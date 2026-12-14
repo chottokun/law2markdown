@@ -204,6 +204,29 @@ def convert_law_xml_content_with_meta(
         def_body = render_definitions_markdown(meta, definitions)
         def_file.write_text(f"{def_fm}\n\n{def_body}\n", encoding="utf-8")
 
+    # 4b. Export yomikae.json (if any yomikae rules found)
+    import json
+    from dataclasses import asdict
+
+    from law2markdown.analyzer.yomikae import extract_yomikae_rules
+
+    yomikae_rules = extract_yomikae_rules(
+        parsed.articles,
+        law_meta=meta,
+        corpus_index=corpus_index,
+    )
+    if yomikae_rules:
+        yomikae_file = base_path / "yomikae.json"
+        yomikae_payload = {
+            "law_id": meta.law_id,
+            "law_title": meta.title,
+            "rules": [asdict(r) for r in yomikae_rules],
+        }
+        yomikae_file.write_text(
+            json.dumps(yomikae_payload, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
     # 5. Export index.md
     index_file = base_path / "index.md"
     index_fm = render_index_frontmatter(meta, timestamp=iso_timestamp)

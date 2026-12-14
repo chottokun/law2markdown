@@ -96,6 +96,20 @@ class ReferenceTarget:
 
 
 @dataclass
+class YomikaeRule:
+    """読替え規定の構造化ルール."""
+
+    source_article_id: str
+    source_paragraph: int | None
+    target_law_id: str
+    target_article_num: str
+    target_paragraph: int | None
+    before_text: str
+    after_text: str
+    kind: str = "inline"  # "inline" | "table"
+
+
+@dataclass
 class ArticleContent:
     """条文コンテンツ."""
 
@@ -115,6 +129,7 @@ class ArticleContent:
     inbound_references: list[str] = field(default_factory=list)
     external_references: list[str] = field(default_factory=list)
     structured_references: list[ReferenceTarget] = field(default_factory=list)
+    yomikae_rules: list[YomikaeRule] = field(default_factory=list)
     defined_terms: list[str] = field(default_factory=list)
     referenced_terms: list[str] = field(default_factory=list)
     child_anchors: list[ChildAnchor] = field(default_factory=list)

@@ -86,6 +86,11 @@ def main() -> int:
     q_term.add_argument("term", help="専門用語")
     q_term.add_argument("-d", "--kb-dir", default="./output", help="ナレッジベースディレクトリ")
 
+    q_yomi = query_sub.add_parser("resolve-yomikae", help="準用・読替え規定を適用した条文の取得")
+    q_yomi.add_argument("law", help="法令名または法令ID")
+    q_yomi.add_argument("article_num", help="読替えを規定する条番号")
+    q_yomi.add_argument("-d", "--kb-dir", default="./output", help="ナレッジベースディレクトリ")
+
     # mcp コマンド
     mcp_parser = subparsers.add_parser(
         "mcp", help="Agentic RAG 用 MCP (Model Context Protocol) サーバー起動"
@@ -145,6 +150,8 @@ def main() -> int:
         elif args.command == "query":
             import json
 
+            from law2markdown.query import resolve_yomikae
+
             res: dict = {}
             if args.query_cmd == "get-article":
                 res = get_article(
@@ -158,6 +165,8 @@ def main() -> int:
                 )
             elif args.query_cmd == "lookup-term":
                 res = lookup_term(args.kb_dir, args.law, args.term)
+            elif args.query_cmd == "resolve-yomikae":
+                res = resolve_yomikae(args.kb_dir, args.law, args.article_num)
             else:
                 query_parser.print_help()
                 return 1

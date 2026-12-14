@@ -327,3 +327,90 @@ def lookup_term(
         "article": def_art,
         "raw_section": section_text,
     }
+
+
+def resolve_yomikae(
+    kb_dir: str | Path,
+    law_title_or_id: str,
+    article_num: str | int,
+) -> dict[str, Any]:
+    """Load yomikae rules defined by the given article and apply them to target provisions."""
+    import json
+
+    from law2markdown.analyzer.yomikae import apply_yomikae
+    from law2markdown.models import YomikaeRule
+
+    art_res = get_article(kb_dir, law_title_or_id, article_num)
+    if not art_res["found"]:
+        return art_res
+
+    law_dir = _find_law_dir(kb_dir, law_title_or_id)
+    assert law_dir is not None
+    yomikae_file = law_dir / "yomikae.json"
+    if not yomikae_file.exists():
+        return {
+            "found": False,
+            "error": f"No yomikae rules found for: {law_dir.name}",
+        }
+
+    payload = json.loads(yomikae_file.read_text(encoding="utf-8"))
+    source_article_id = art_res["article_id"]
+    raw_rules = [
+        r for r in payload.get("rules", []) if r.get("source_article_id") == source_article_id
+    ]
+    if not raw_rules:
+        return {
+            "found": False,
+            "error": f"No yomikae rules defined in {source_article_id} of {law_dir.name}",
+        }
+
+    grouped: dict[tuple[str, str, int | None], list[YomikaeRule]] = {}
+    for item in raw_rules:
+        rule = YomikaeRule(
+            source_article_id=str(item.get("source_article_id", "")),
+            source_paragraph=item.get("source_paragraph"),
+            target_law_id=str(item.get("target_law_id", "")),
+            target_article_num=str(item.get("target_article_num", "")),
+            target_paragraph=item.get("target_paragraph"),
+            before_text=str(item.get("before_text", "")),
+            after_text=str(item.get("after_text", "")),
+            kind=str(item.get("kind", "inline")),
+        )
+        key = (rule.target_law_id, rule.target_article_num, rule.target_paragraph)
+        grouped.setdefault(key, []).append(rule)
+
+    resolutions: list[dict[str, Any]] = []
+    for (t_law_id, t_art_num, t_para), rules in grouped.items():
+        target_law_ref = t_law_id or law_dir.name
+        target_res = get_article(kb_dir, target_law_ref, t_art_num, paragraph_num=t_para)
+        if not target_res.get("found"):
+            resolutions.append(
+                {
+                    "target_law": target_law_ref,
+                    "target_article_num": t_art_num,
+                    "target_paragraph": t_para,
+                    "resolved": False,
+                    "error": target_res.get("error", "Target provision not found"),
+                }
+            )
+            continue
+
+        applied = apply_yomikae(target_res["body"], rules)
+        resolutions.append(
+            {
+                "target_law": target_res["law"],
+                "target_article_id": target_res["article_id"],
+                "target_article_num": t_art_num,
+                "target_paragraph": t_para,
+                "target_title": target_res["title"],
+                "resolved": True,
+                **applied,
+            }
+        )
+
+    return {
+        "found": True,
+        "law": law_dir.name,
+        "source_article_id": source_article_id,
+        "resolutions": resolutions,
+    }
