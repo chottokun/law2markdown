@@ -138,6 +138,15 @@ def _extract_inline_rules_from_text(
         return []
 
     source_art = articles[art_idx]
+    all_span_refs = extract_unit_references_with_spans(
+        text,
+        articles,
+        art_by_num,
+        art_idx=art_idx,
+        para_idx=para_idx,
+        item_idx=None,
+        external_resolver=external_resolver,
+    )
     rules: list[YomikaeRule] = []
     pos = 0
     length = len(text)
@@ -187,15 +196,7 @@ def _extract_inline_rules_from_text(
 
         # Resolve top-level target provision(s) from text immediately preceding 「中」
         prefix_text = text[:mid_idx]
-        span_refs = extract_unit_references_with_spans(
-            prefix_text,
-            articles,
-            art_by_num,
-            art_idx=art_idx,
-            para_idx=para_idx,
-            item_idx=None,
-            external_resolver=external_resolver,
-        )
+        span_refs = [s for s in all_span_refs if s[1] <= mid_idx]
         targets = _select_inline_targets(prefix_text, span_refs)
         for target in targets:
             for b_txt, a_txt in pairs:

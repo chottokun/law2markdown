@@ -37,6 +37,11 @@ def normalize_law_num(law_num: str) -> str:
     return re.sub(r"\s+", "", law_num)
 
 
+def base_law_id(law_id: str) -> str:
+    """Extract canonical base law ID without e-Gov enforcement-date suffix."""
+    return law_id.split("_")[0].strip() or law_id
+
+
 @dataclass
 class LawSummary:
     """Lightweight structural summary of a single law for cross-law resolution."""
@@ -111,6 +116,8 @@ class LawCorpusIndex:
         self.by_old_title: dict[str, list[LawSummary]] = {}
         self._max_title_len: int = 0
         self._max_old_title_len: int = 0
+        self._title_suffixes2: set[str] = set()
+        self._old_title_suffixes2: set[str] = set()
 
     def register(self, summary: LawSummary) -> None:
         """Register a LawSummary into the corpus index.
@@ -133,6 +140,8 @@ class LawCorpusIndex:
                 bucket.append(summary)
             if len(summary.title) > self._max_title_len:
                 self._max_title_len = len(summary.title)
+            if len(summary.title) >= 2:
+                self._title_suffixes2.add(summary.title[-2:])
 
         if summary.old_title:
             bucket = self.by_old_title.setdefault(summary.old_title, [])
@@ -140,15 +149,29 @@ class LawCorpusIndex:
                 bucket.append(summary)
             if len(summary.old_title) > self._max_old_title_len:
                 self._max_old_title_len = len(summary.old_title)
+            if len(summary.old_title) >= 2:
+                self._old_title_suffixes2.add(summary.old_title[-2:])
 
     def _pick_unique(self, candidates: list[LawSummary] | None) -> LawSummary | None:
         if not candidates:
             return None
         if len(candidates) == 1:
             return self.by_id.get(candidates[0].law_id, candidates[0])
-        executed = [c for c in candidates if not c.is_unexecuted]
-        if len(executed) == 1:
-            return self.by_id.get(executed[0].law_id, executed[0])
+
+        by_base: dict[str, list[LawSummary]] = {}
+        for c in candidates:
+            by_base.setdefault(base_law_id(c.law_id), []).append(c)
+
+        if len(by_base) == 1:
+            for c in candidates:
+                if not c.is_unexecuted:
+                    return self.by_id.get(c.law_id, c)
+            return self.by_id.get(candidates[0].law_id, candidates[0])
+
+        non_empty_bases = [[c for c in cs if not c.is_unexecuted] for cs in by_base.values()]
+        non_empty_bases = [cs for cs in non_empty_bases if cs]
+        if len(non_empty_bases) == 1:
+            return self.by_id.get(non_empty_bases[0][0].law_id, non_empty_bases[0][0])
         return None
 
     def resolve_by_id(self, law_id: str) -> LawSummary | None:
@@ -165,7 +188,7 @@ class LawCorpusIndex:
 
     def resolve_by_title_suffix(self, text: str) -> tuple[str, LawSummary] | None:
         """Find the longest registered law title matching the suffix of text."""
-        if not text or self._max_title_len == 0:
+        if len(text) < 2 or self._max_title_len == 0 or text[-2:] not in self._title_suffixes2:
             return None
         max_len = min(len(text), self._max_title_len)
         for length in range(max_len, 1, -1):
@@ -184,7 +207,11 @@ class LawCorpusIndex:
 
     def resolve_by_old_title_suffix(self, text: str) -> tuple[str, LawSummary] | None:
         """Find the longest registered obsolete law title matching the suffix of text."""
-        if not text or self._max_old_title_len == 0:
+        if (
+            len(text) < 2
+            or self._max_old_title_len == 0
+            or text[-2:] not in self._old_title_suffixes2
+        ):
             return None
         max_len = min(len(text), self._max_old_title_len)
         for length in range(max_len, 1, -1):
@@ -241,6 +268,7 @@ class LawAbbreviationMap:
         self.global_map: dict[str, str] = {}
         self.group_map: dict[str, dict[str, str]] = {}
         self.article_map: dict[str, dict[str, str]] = {}
+        curr_base_id = base_law_id(meta.law_id)
 
         for art in articles:
             text = _collect_article_text(art)
@@ -251,7 +279,7 @@ class LawAbbreviationMap:
                 if not abbr:
                     continue
                 target_id = self._resolve_abbr_target(text, m.start(), corpus_index)
-                if not target_id or target_id == meta.law_id:
+                if not target_id or base_law_id(target_id) == curr_base_id:
                     continue
                 if not _LAW_SUFFIX_RE.search(abbr) and target_id not in corpus_index.by_id:
                     continue
@@ -266,11 +294,11 @@ class LawAbbreviationMap:
         # Implicit parent law ('法') and cabinet order ('令') for enforcement orders/rules
         if "法" not in self.global_map:
             parent = corpus_index.resolve_parent_law(meta.title)
-            if parent is not None and parent.law_id != meta.law_id:
+            if parent is not None and base_law_id(parent.law_id) != curr_base_id:
                 self.global_map["法"] = parent.law_id
         if "令" not in self.global_map:
             order = corpus_index.resolve_cabinet_order(meta.title)
-            if order is not None and order.law_id != meta.law_id:
+            if order is not None and base_law_id(order.law_id) != curr_base_id:
                 self.global_map["令"] = order.law_id
 
     @staticmethod
@@ -311,6 +339,7 @@ def make_external_resolver(
     abbr_map: dict[str, str],
 ) -> Callable[[str, Any], tuple[str, str]]:
     """Create a prefix resolver callback compatible with reference._extract_unit_references."""
+    curr_base_id = base_law_id(current_law_id)
 
     def _resolve(prefix: str, last_any: Any) -> tuple[str, str]:
         stripped = prefix.rstrip()
@@ -328,7 +357,7 @@ def make_external_resolver(
         if m_cite:
             found = corpus_index.resolve_by_law_num(m_cite.group(1))
             if found is not None:
-                if found.law_id == current_law_id:
+                if base_law_id(found.law_id) == curr_base_id:
                     return "local", ""
                 return "external", found.law_id
             return "external", ""
@@ -360,7 +389,7 @@ def make_external_resolver(
                 best_law_id = summary.law_id
 
         if best_law_id:
-            if best_law_id == current_law_id:
+            if base_law_id(best_law_id) == curr_base_id:
                 return "local", ""
             return "external", best_law_id
 

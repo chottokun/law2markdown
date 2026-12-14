@@ -180,3 +180,37 @@ def test_two_pass_zip_conversion_cross_law_links_and_parquet(tmp_path: Path):
     rule_rec = next(r for r in records if r.law_id == "501M60000000030")
     assert "501AC0000000010#art_002_第二条" in rule_rec.external_references
     assert "501CO0000000020#art_001_第一条" in rule_rec.external_references
+
+
+def test_multi_version_same_base_law_id_resolution(tmp_path: Path):
+    zip_path = tmp_path / "multi_ver.zip"
+    out_dir = tmp_path / "kb"
+
+    # Two enforcement versions of the same base law_id (322AC0000000049) with NO CSV
+    ver2_xml = OTHER_LAW_XML.replace(
+        "<Sentence>適用を定める。</Sentence>",
+        "<Sentence>労働基準サンプル法第一条を準用する。</Sentence>",
+    )
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("322AC0000000049_20250401_001/322AC0000000049.xml", OTHER_LAW_XML)
+        zf.writestr("322AC0000000049_20270401_002/322AC0000000049.xml", ver2_xml)
+        zf.writestr("501AC0000000010/501AC0000000010.xml", PARENT_LAW_XML)
+
+    convert_law_zip_file(str(zip_path), str(out_dir))
+
+    report = validate_directory_links(out_dir)
+    assert report.is_valid, f"Broken links found: {report.broken_links}"
+
+    # PARENT_LAW_XML citing 昭和二十二年法律第四十九号 resolves to primary version (idx 0)
+    parent_art1 = (out_dir / "サンプル基本法" / "articles" / "art_001_第一条.md").read_text(
+        encoding="utf-8"
+    )
+    assert "322AC0000000049_20250401_001#art_002_第二条" in parent_art1
+    assert "../../労働基準サンプル法/articles/art_002_第二条.md" in parent_art1
+
+    # Second version citing its own title resolves as local, NOT external reference
+    ver2_art2 = (out_dir / "労働基準サンプル法_2" / "articles" / "art_002_第二条.md").read_text(
+        encoding="utf-8"
+    )
+    assert "external_references:" not in ver2_art2
+    assert "./art_001_第一条.md" in ver2_art2
