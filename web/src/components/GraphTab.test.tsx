@@ -2,7 +2,13 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ArticleSummary, LawCatalogEntry } from '../lib/types';
 
-const { cytoscapeMock, cyInstanceMock, fetchLawArticlesMock } = vi.hoisted(() => {
+const {
+  cytoscapeMock,
+  cyInstanceMock,
+  fetchLawArticlesMock,
+  fetchExternalInboundReferencesMock,
+  fetchMacroGraphMock,
+} = vi.hoisted(() => {
   const instance = {
     on: vi.fn(),
     one: vi.fn(),
@@ -23,6 +29,8 @@ const { cytoscapeMock, cyInstanceMock, fetchLawArticlesMock } = vi.hoisted(() =>
     cyInstanceMock: instance,
     cytoscapeMock: vi.fn(() => instance),
     fetchLawArticlesMock: vi.fn(),
+    fetchExternalInboundReferencesMock: vi.fn(),
+    fetchMacroGraphMock: vi.fn(),
   };
 });
 
@@ -32,6 +40,8 @@ vi.mock('cytoscape', () => ({
 
 vi.mock('../lib/queries', () => ({
   fetchLawArticles: fetchLawArticlesMock,
+  fetchExternalInboundReferences: fetchExternalInboundReferencesMock,
+  fetchMacroGraph: fetchMacroGraphMock,
 }));
 
 import { GraphTab } from './GraphTab';
@@ -44,6 +54,7 @@ const sampleArticles: ArticleSummary[] = [
     title: '日本国憲法 第一条',
     outbound_references: ['art_002_第二条'],
     inbound_references: [],
+    external_references: ['329AC0000000089#art_10'],
     defined_terms: [],
   },
   {
@@ -53,6 +64,7 @@ const sampleArticles: ArticleSummary[] = [
     title: '日本国憲法 第二条',
     outbound_references: [],
     inbound_references: ['art_001_第一条'],
+    external_references: [],
     defined_terms: [],
   },
 ];
@@ -64,6 +76,12 @@ const catalog: LawCatalogEntry[] = [
     law_title: '日本国憲法',
     article_count: 2,
   },
+  {
+    law_id: '329AC0000000089',
+    law_num: '明治二十九年法律第八十九号',
+    law_title: '民法',
+    article_count: 1050,
+  },
 ];
 
 describe('GraphTab', () => {
@@ -73,6 +91,8 @@ describe('GraphTab', () => {
     cyInstanceMock.animate.mockClear();
     cyInstanceMock.zoom.mockReturnValue(1);
     fetchLawArticlesMock.mockReset();
+    fetchExternalInboundReferencesMock.mockReset();
+    fetchMacroGraphMock.mockReset();
   });
 
   it('keeps the canvas container mounted while loading and initializes Cytoscape after resolve', async () => {
@@ -121,6 +141,8 @@ describe('GraphTab', () => {
     expect(firstCallArg.motionBlur).toBe(false);
     expect(cyInstanceMock.resize).toHaveBeenCalled();
     expect(screen.getByText('条文ノード: 2')).toBeInTheDocument();
+    expect(fetchExternalInboundReferencesMock).not.toHaveBeenCalled();
+    expect(fetchMacroGraphMock).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole('button', { name: '拡大' }));
     expect(cyInstanceMock.animate).toHaveBeenCalledWith(
@@ -155,4 +177,103 @@ describe('GraphTab', () => {
     });
     expect(cytoscapeMock).not.toHaveBeenCalled();
   });
+
+  it('switches to 1-hop cross-law ego mode and renders external inbound/outbound nodes', async () => {
+    fetchLawArticlesMock.mockResolvedValue(sampleArticles);
+    fetchExternalInboundReferencesMock.mockResolvedValue([
+      {
+        law_id: '501M60000000030',
+        law_title: 'サンプル施行規則',
+        article_num: '3',
+        title: 'サンプル施行規則 第三条',
+        matched_ref: '321CONSTITUTION#art_1',
+      },
+    ]);
+
+    const onOpenInViewer = vi.fn();
+    render(
+      <GraphTab
+        catalog={catalog}
+        selectedLawId="321CONSTITUTION"
+        selectedArticleNum="1"
+        onSelectLaw={vi.fn()}
+        onOpenInViewer={onOpenInViewer}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('条文ノード: 2')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '他法令1-hop' }));
+
+    await waitFor(() => {
+      expect(fetchExternalInboundReferencesMock).toHaveBeenCalledWith(
+        '321CONSTITUTION',
+        '1',
+        40,
+      );
+      expect(screen.getByText('他法令被参照元 (1)')).toBeInTheDocument();
+    });
+
+    const latestCall = (cytoscapeMock.mock.calls as unknown[][]).at(-1)![0] as {
+      elements: { data: { id: string; kind?: string } }[];
+    };
+    const nodeKinds = latestCall.elements.map((el) => el.data.kind).filter(Boolean);
+    expect(nodeKinds).toContain('ext-out');
+    expect(nodeKinds).toContain('ext-in');
+
+    fireEvent.click(screen.getByRole('button', { name: 'サンプル施行規則 第3条' }));
+    expect(onOpenInViewer).toHaveBeenCalledWith('501M60000000030', '3');
+  });
+
+  it('switches to macro law ecosystem map mode and builds law-level graph elements', async () => {
+    fetchLawArticlesMock.mockResolvedValue(sampleArticles);
+    fetchMacroGraphMock.mockResolvedValue({
+      nodes: [
+        {
+          law_id: '321CONSTITUTION',
+          law_title: '日本国憲法',
+          law_num: '昭和二十一年憲法',
+          law_type: '憲法',
+          article_count: 2,
+          in_weight: 5,
+          out_weight: 1,
+        },
+        {
+          law_id: '329AC0000000089',
+          law_title: '民法',
+          law_num: '明治二十九年法律第八十九号',
+          law_type: '法律',
+          article_count: 1050,
+          in_weight: 2,
+          out_weight: 3,
+        },
+      ],
+      edges: [{ source: '329AC0000000089', target: '321CONSTITUTION', weight: 5 }],
+    });
+
+    render(
+      <GraphTab
+        catalog={catalog}
+        selectedLawId="321CONSTITUTION"
+        selectedArticleNum={null}
+        onSelectLaw={vi.fn()}
+        onOpenInViewer={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('条文ノード: 2')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '法令間マップ' }));
+
+    await waitFor(() => {
+      expect(fetchMacroGraphMock).toHaveBeenCalledTimes(1);
+      expect(screen.getByText('法令ノード: 2')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: '日本国憲法 (5件)' })).toBeInTheDocument();
+    });
+  });
 });
+
