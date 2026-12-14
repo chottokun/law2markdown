@@ -5,7 +5,13 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from law2markdown.query import get_article, get_hierarchy, lookup_term, trace_references
+from law2markdown.query import (
+    get_article,
+    get_hierarchy,
+    lookup_term,
+    resolve_yomikae,
+    trace_references,
+)
 
 TOOLS_DEFINITION = [
     {
@@ -81,6 +87,21 @@ TOOLS_DEFINITION = [
             "required": ["law", "term"],
         },
     },
+    {
+        "name": "resolve_yomikae",
+        "description": (
+            "指定した条文が規定する読替えルール（文中読替え・読替え表）を対象条文へ"
+            "決定論的に適用し、読替え後の仮想条文テキストと適用ログを返却します。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "law": {"type": "string", "description": "法令名または法令ID"},
+                "article_num": {"type": "string", "description": "読替えを規定する条番号"},
+            },
+            "required": ["law", "article_num"],
+        },
+    },
 ]
 
 
@@ -154,6 +175,12 @@ def handle_mcp_request(raw_json: str, kb_dir: str | Path = ".") -> str:
                     kb_dir=kb_dir,
                     law_title_or_id=args.get("law", ""),
                     term=args.get("term", ""),
+                )
+            elif tool_name == "resolve_yomikae":
+                result_data = resolve_yomikae(
+                    kb_dir=kb_dir,
+                    law_title_or_id=args.get("law", ""),
+                    article_num=args.get("article_num", ""),
                 )
             else:
                 return json.dumps(

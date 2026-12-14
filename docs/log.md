@@ -1,5 +1,16 @@
 # LLM-Wiki 変更ログ
 
+## 2026-12-14
+* **Update**: 参照解析エンジン (`analyzer/reference.py`) を高度化。引用句 `「…」` マスキング、括弧深さ別の文脈継承、条・項・号の複合/相対/範囲参照解決、および他法令参照による自法令誤結合の防止を実装。
+* **Update**: 法令用語定義解析 (`analyzer/definition.py`) に編・章・節・款・目・条の階層スコープ管理を導入し、局所定義の正確な上書き・リンク解決に対応。
+* **Creation**: 2パス全法令横断インデックス (`analyzer/corpus_index.py`) を新規実装。ZIP 一括変換時に法令番号・法令名・階層略称・親法 (`法`)/施行令 (`令`) を決定論的に解決し、`external_references`（Frontmatter / Parquet / `trace_references`）および他法令への相対 Markdown リンクを生成。
+* **Creation**: 読替え・準用構造化エンジン (`analyzer/yomikae.py`) を新規実装。文中読替えおよび `rowspan` 付き 3 列読替え表を抽出し、`yomikae.json` 出力・CLI (`law2md query resolve-yomikae`)・MCP ツール (`resolve_yomikae`) による決定論的な仮想展開を提供。
+* **Creation**: 原本整合性監査エンジン (`analyzer/integrity.py`) および CLI (`law2md audit`, `--integrity-report`) を新規実装。参照先不在・削除条文参照・読替え字句不一致・番号重複/逆転・括弧不対応・旧題名引用を検出・JSON 出力。
+* **Performance & Security**: `filelock` を `4.5.3` へ更新 (`uv audit` 0 件)。さらに e-Gov 全法令アーカイブ（10,315 XML）ベンチマークに向けて、Pass 1 軽量 XML 抽出 (`parse_law_summary_from_xml`)・3 文字接尾辞インデックス＆Trie 正規表現・ZIP `fork` 並列実行・`dataset.py` Frontmatter 高速パーサ＆`os.walk` 走査を実装。
+* **Verification (10,315-Law Full Corpus)**: 全法令 ZIP 変換（`10,315` 法令、`440.35s`）、全リンク検証（`555,338` ファイル / `4,623,726` リンク中リンク切れ `0` 件、`yomikae.json` `3,954` 件 / `272,375` ルール、`definitions.md` `8,368` 件）、Parquet 生成（`487,983` 条文行、`external_references` あり `194,666` 行 / `594,554` エッジ、`183.6 MB`、`209.21s`）、原本整合性監査（`10,315` 法令・`487,983` 条文・`349.46s`、例外 0 件）を完走。
+* **Update**: Web Explorer (`web/src/`) にて `external_references` のチップ表示・他法令ジャンプ（`DESCRIBE laws_articles` による旧 Parquet スキーマ自動フォールバック付き）を実装。
+* **Update**: アーキテクチャ文書 (`docs/architecture/pipeline.md`)、インフラ文書 (`docs/infrastructure/cli_and_env.md`)、`README.md`、`CHANGELOG.md` を最新実装に同期。
+
 ## 2026-11-20
 * **Fix**: `build-dataset.yml` の定期実行（schedule）時に `inputs.scope` が空となり `core`（主要14法令）へフォールバックしていた不具合を修正。既定値を `all` に変更。2026-11-15 の定期リリースは 14 法令・5,248 条文に縮退していた。
 * **Update**: GitHub Releases 本文にスコープ・法令数・条文数を Parquet から集計して記載するよう変更。

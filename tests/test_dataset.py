@@ -161,3 +161,63 @@ defined_terms: ["契約", "債権"]
         assert data["analytics"]["totalDefinedTerms"] == 3
         assert len(data["analytics"]["topLawsByArticles"]) == 1
         assert len(data["analytics"]["topLawsByTerms"]) == 1
+
+
+def test_parse_frontmatter_matches_yaml_and_fallbacks() -> None:
+    import yaml
+
+    from law2markdown.models import ArticleContent, ChildAnchor, LawMetadata
+    from law2markdown.renderer.frontmatter import render_article_frontmatter
+
+    meta = LawMetadata(
+        law_num_text="令和元年法律第一号",
+        title="テスト「法」",
+        title_kana="てすとほう",
+        law_id="501AC0000000001",
+        promulgate_date="令和元年五月一日",
+        enforce_date="令和二年四月一日",
+        amend_law_title="改正法",
+        amend_law_num="令和二年法律第二号",
+        law_type="Act",
+    )
+    art = ArticleContent(
+        article_id="art_001_第一条",
+        num="1",
+        title="第一条",
+        caption="（目的）",
+        chapter="第一章　総則",
+        hierarchy_path="テスト法 > 第一章　総則 > 第一条（目的）",
+        outbound_references=["art_002_第二条"],
+        inbound_references=[],
+        external_references=["322AC0000000049#art_032_第三十二条"],
+        defined_terms=["労働者"],
+        child_anchors=[
+            ChildAnchor(id="p1", level="paragraph", label="第1項", start_offset=10, end_offset=50)
+        ],
+    )
+    fm = render_article_frontmatter(meta, art, timestamp="2026-01-01T00:00:00+00:00")
+    md_doc = f"{fm}\n\n# 第一条\n本文---\n段落\n"
+
+    fm_raw = fm.split("---\n", 1)[1].rsplit("\n---", 1)[0]
+    expected_meta = yaml.safe_load(fm_raw)
+    parsed_meta, parsed_body = parse_frontmatter(md_doc)
+    assert parsed_meta == expected_meta
+    assert parsed_body == "# 第一条\n本文---\n段落\n"
+
+    # Fallback on YAML flow lists and multiline literal scalars
+    fallback_doc = """---
+title: "テスト法"
+tags: [law, Act]
+note: |
+  複数行の
+  コメント
+extra: null
+---
+
+本文
+"""
+    fb_meta, fb_body = parse_frontmatter(fallback_doc)
+    assert fb_meta["tags"] == ["law", "Act"]
+    assert fb_meta["note"] == "複数行の\nコメント\n"
+    assert fb_meta["extra"] is None
+    assert fb_body == "本文\n"

@@ -54,11 +54,32 @@ def main() -> int:
     convert_parser.add_argument("input_path", help="入力 XML ファイルのパス")
     convert_parser.add_argument("-o", "--output-dir", default="./output", help="出力ディレクトリ")
     convert_parser.add_argument("--law-id", default="", help="法令ID (ディレクトリ名)")
+    convert_parser.add_argument(
+        "--integrity-report",
+        default=None,
+        help="原本整合性レポート JSON の出力先パス（任意）",
+    )
 
     # convert-zip コマンド
     zip_parser = subparsers.add_parser("convert-zip", help="ZIP ファイル内 XML の一括変換")
     zip_parser.add_argument("zip_path", help="入力 ZIP ファイルのパス")
     zip_parser.add_argument("-o", "--output-dir", default="./output", help="出力ディレクトリ")
+    zip_parser.add_argument(
+        "--integrity-report",
+        default=None,
+        help="原本整合性レポート JSON の出力先パス（任意）",
+    )
+
+    # audit コマンド
+    audit_parser = subparsers.add_parser(
+        "audit", help="法令 XML / ZIP の原本整合性・構造異常チェック"
+    )
+    audit_parser.add_argument("input_path", help="検査対象の XML または ZIP ファイルパス")
+    audit_parser.add_argument(
+        "--json-out",
+        default=None,
+        help="検出結果レポートを JSON 形式で出力するパス（任意）",
+    )
 
     # query コマンド
     query_parser = subparsers.add_parser("query", help="変換済ナレッジベースに対する法探索クエリ")
@@ -85,6 +106,11 @@ def main() -> int:
     q_term.add_argument("law", help="法令名または法令ID")
     q_term.add_argument("term", help="専門用語")
     q_term.add_argument("-d", "--kb-dir", default="./output", help="ナレッジベースディレクトリ")
+
+    q_yomi = query_sub.add_parser("resolve-yomikae", help="準用・読替え規定を適用した条文の取得")
+    q_yomi.add_argument("law", help="法令名または法令ID")
+    q_yomi.add_argument("article_num", help="読替えを規定する条番号")
+    q_yomi.add_argument("-d", "--kb-dir", default="./output", help="ナレッジベースディレクトリ")
 
     # mcp コマンド
     mcp_parser = subparsers.add_parser(
@@ -130,6 +156,7 @@ def main() -> int:
                 xml_path=args.input_path,
                 output_dir=args.output_dir,
                 law_id=args.law_id,
+                integrity_report_path=args.integrity_report,
             )
             print(f"変換完了: {out_path}")
             is_valid = print_audit_report(args.output_dir)
@@ -138,12 +165,39 @@ def main() -> int:
             out_paths = convert_law_zip_file(
                 zip_path=args.zip_path,
                 output_dir=args.output_dir,
+                integrity_report_path=args.integrity_report,
             )
             print(f"ZIP 一括変換完了: {len(out_paths)} 件の法令を出力しました -> {args.output_dir}")
             is_valid = print_audit_report(args.output_dir)
             return 0 if is_valid else 1
+        elif args.command == "audit":
+            from pathlib import Path
+
+            from law2markdown.analyzer.integrity import audit_xml_file, audit_zip_file
+
+            target_path = Path(args.input_path)
+            if target_path.suffix.lower() == ".zip":
+                report = audit_zip_file(target_path)
+            else:
+                report = audit_xml_file(target_path)
+
+            print("\n--- 🔍 法令原本整合性監査レポート ---")
+            print(f"・対象ファイル: {target_path}")
+            print(
+                f"・検査法令数: {report.laws_checked:,} 件 (条文: {report.articles_checked:,} 件)"
+            )
+            print(f"・検出件数: {len(report.issues):,} 件")
+            for cat, cnt in report.counts_by_category().items():
+                print(f"  - {cat}: {cnt:,} 件")
+            if args.json_out:
+                out_json = report.write_json(args.json_out)
+                print(f"・JSON レポート出力: {out_json}")
+            print()
+            return 0
         elif args.command == "query":
             import json
+
+            from law2markdown.query import resolve_yomikae
 
             res: dict = {}
             if args.query_cmd == "get-article":
@@ -158,6 +212,8 @@ def main() -> int:
                 )
             elif args.query_cmd == "lookup-term":
                 res = lookup_term(args.kb_dir, args.law, args.term)
+            elif args.query_cmd == "resolve-yomikae":
+                res = resolve_yomikae(args.kb_dir, args.law, args.article_num)
             else:
                 query_parser.print_help()
                 return 1

@@ -134,3 +134,35 @@ def test_parse_ruby_and_subitem(ruby_and_subitem_xml):
     sub = item.subitems[0]
     assert sub.title == "イ"
     assert sub.sentences[0] == "サブアイテムのテキスト。"
+    assert art.paragraphs[0].xml_num == "1"
+    assert item.num == "1"
+    assert sub.num == "1"
+
+
+def test_parse_deleted_article():
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+<Law Era="Showa" Year="22" Num="49" LawType="Act" Lang="ja">
+  <LawNum>昭和二十二年法律第四十九号</LawNum>
+  <LawBody>
+    <LawTitle>テスト法</LawTitle>
+    <MainProvision>
+      <Article Num="1">
+        <ArticleTitle>第一条</ArticleTitle>
+        <Paragraph Num="1">
+          <ParagraphNum/>
+          <ParagraphSentence><Sentence>削除</Sentence></ParagraphSentence>
+        </Paragraph>
+      </Article>
+      <Article Num="2">
+        <ArticleTitle>第二条</ArticleTitle>
+        <Paragraph Num="1">
+          <ParagraphNum/>
+          <ParagraphSentence><Sentence>本条は有効な規定である。</Sentence></ParagraphSentence>
+        </Paragraph>
+      </Article>
+    </MainProvision>
+  </LawBody>
+</Law>"""
+    parsed = parse_law_xml(xml)
+    assert parsed.articles[0].is_deleted is True
+    assert parsed.articles[1].is_deleted is False

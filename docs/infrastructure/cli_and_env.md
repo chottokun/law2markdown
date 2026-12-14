@@ -4,8 +4,8 @@ title: 実行環境と CLI 仕様
 description: Python 3.12+ / uv 環境構成および law2md CLI コマンドの使用方法・オプション仕様
 status: stable
 generated:
-  by: agent/gemini-3.7-flash
-  at: 2026-08-14T20:45:00+09:00
+  by: agent/antigravity
+  at: 2026-12-14T20:54:00+09:00
 tags:
   - infrastructure
   - cli
@@ -28,9 +28,9 @@ sources:
 - **Python**: 3.12+
 - **パッケージマネージャー**: `uv`
 - **主要依存ライブラリ**:
-  - `click` (CLI インターフェース)
-  - `pyyaml` (YAML Frontmatter 生成・検証)
-  - `pytest`, `pytest-cov`, `ruff`, `mypy` (テスト・静的解析)
+  - `lxml` (法令標準 XML 高速パース)
+  - `pyarrow`, `huggingface_hub` (オプション: データセット Parquet 出力・HF 公開)
+  - `pytest`, `pytest-cov`, `ruff` (テスト・静的解析)
 
 ## 3. CLI コマンド仕様
 
@@ -39,27 +39,37 @@ sources:
 ### 3.1 単一 XML 変換 (`convert`)
 
 ```bash
-uv run law2md convert <path/to/law.xml> -o <output_dir>
+uv run law2md convert <path/to/law.xml> -o <output_dir> [--integrity-report <report.json>]
 ```
 
 - **引数**: XML ファイルパス
 - **オプション**:
-  - `-o, --output-dir`: 出力先ルートディレクトリ（必須）
+  - `-o, --output-dir`: 出力先ルートディレクトリ
   - `--law-id`: 法令 ID の明示的指定（任意）
+  - `--integrity-report`: 変換と同時に原本整合性レポートを JSON 出力するパス（任意）
 
 ### 3.2 法令 ZIP 変換 (`convert-zip`)
 
 ```bash
-uv run law2md convert-zip <path/to/law.zip> -o <output_dir>
+uv run law2md convert-zip <path/to/law.zip> -o <output_dir> [--integrity-report <report.json>]
 ```
 
 - **引数**: e-Gov 法令 ZIP アーカイブパス（XML および メタデータ CSV を内包）
 - **オプション**:
-  - `-o, --output-dir`: 出力先ルートディレクトリ（必須）
+  - `-o, --output-dir`: 出力先ルートディレクトリ
+  - `--integrity-report`: 変換と同時に全法令横断の原本整合性レポートを JSON 出力するパス（任意）
 
-### 3.3 法探索クエリ (`query`)
+### 3.3 法令原本整合性監査 (`audit`)
 
-変換済みナレッジベースから、特定条文・項スライス・上位階層・相互参照・定義語を直接照会します。
+e-Gov 法令 XML または ZIP アーカイブを対象に、参照先不在・削除条文参照・読替え字句不一致・番号重複/逆転・括弧不対応・旧題名引用などの原本異常を決定論的に検出します。
+
+```bash
+uv run law2md audit <path/to/law.xml_or_zip> [--json-out <report.json>]
+```
+
+### 3.4 法探索クエリ (`query`)
+
+変換済みナレッジベースから、特定条文・項スライス・上位階層・相互参照（他法令参照含む）・定義語・読替え適用後条文を直接照会します。
 
 ```bash
 # 1. 条文または特定項の取得
@@ -68,24 +78,27 @@ uv run law2md query get-article <法令名> <条番号> [-p <項番号>] [-d <kb
 # 2. 上位階層および関連条文一覧の取得
 uv run law2md query get-hierarchy <法令名> <条番号> [-d <kb_dir>]
 
-# 3. 参照関係（参照先・被参照元）のグラフ走査
+# 3. 参照関係（参照先・被参照元・他法令参照）のグラフ走査
 uv run law2md query trace-references <法令名> <条番号> [--direction {outbound,inbound,both}] [-d <kb_dir>]
 
 # 4. 法定用語の厳密な定義照会
 uv run law2md query lookup-term <法令名> <専門用語> [-d <kb_dir>]
+
+# 5. 準用・読替え規定を適用した仮想条文の取得
+uv run law2md query resolve-yomikae <法令名> <条番号> [-d <kb_dir>]
 ```
 
-### 3.4 MCP サーバー起動 (`mcp`)
+### 3.5 MCP サーバー起動 (`mcp`)
 
-Model Context Protocol (MCP) stdio JSON-RPC 2.0 サーバーを起動し、Claude Desktop や AI エージェントから4つの探索ツールを利用可能にします。
+Model Context Protocol (MCP) stdio JSON-RPC 2.0 サーバーを起動し、Claude Desktop や AI エージェントから 5 つの探索ツール（`get_article`, `get_hierarchy`, `trace_references`, `lookup_term`, `resolve_yomikae`）を利用可能にします。
 
 ```bash
 uv run law2md mcp -d <output_dir>
 ```
 
-### 3.5 データセット構築・配信 (`dataset`)
+### 3.6 データセット構築・配信 (`dataset`)
 
-日本の主要法令または一括法令を取得し、Parquetテーブル（Hugging Face向け）およびMarkdownアーカイブ（GitHub Releases向け）を構築・自動公開します。
+日本の主要法令または全法令を取得し、Parquetテーブル（Hugging Face向け）およびMarkdownアーカイブ（GitHub Releases向け）を構築・自動公開します。
 
 ```bash
 # 主要法令（憲法、民法、刑法、商法等）の取得・変換・Parquet/アーカイブ構築・Hugging Face公開
@@ -93,7 +106,7 @@ uv run law2md dataset build --scope core --upload-hf --repo-id "Chottokun/japan-
 ```
 
 - **オプション**:
-  - `--scope {core,custom}`: 法令取得スコープ（デフォルト: `core`）
+  - `--scope {core,all,custom}`: 法令取得スコープ（デフォルト: `core`）
   - `-o, --output-dir`: ナレッジベース出力ディレクトリ
   - `--parquet-out`: Parquetファイル出力先
   - `--archive-out`: Markdownアーカイブ出力先（`.tar.zst` または `.tar.gz`）

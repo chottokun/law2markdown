@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildLawGraphElements,
   extractEraFromLawNum,
+  parseExternalReference,
   parseRefArticleKey,
 } from './graphBuilder';
 import type { ArticleSummary } from './types';
@@ -154,5 +155,46 @@ describe('buildLawGraphElements', () => {
     expect(filtered.nodes.map((n) => n.data.id)).toEqual(['1', '2']);
     expect(filtered.stats.nodeCount).toBe(2);
     expect(filtered.stats.totalNodeCount).toBe(3);
+  });
+});
+
+describe('parseExternalReference', () => {
+  it('parses lawId, articleNum, and display label with catalog title lookup', () => {
+    const map = new Map([['322AC0000000049', '労働基準法']]);
+
+    expect(parseExternalReference('322AC0000000049#art_32', map)).toEqual({
+      raw: '322AC0000000049#art_32',
+      lawId: '322AC0000000049',
+      articleNum: '32',
+      label: '労働基準法 第32条',
+    });
+
+    expect(parseExternalReference('322AC0000000049#art_32_2', map)).toEqual({
+      raw: '322AC0000000049#art_32_2',
+      lawId: '322AC0000000049',
+      articleNum: '32_2',
+      label: '労働基準法 第32条の2',
+    });
+
+    expect(parseExternalReference('322AC0000000049#art_037_第三十七条', map)).toEqual({
+      raw: '322AC0000000049#art_037_第三十七条',
+      lawId: '322AC0000000049',
+      articleNum: '37',
+      label: '労働基準法 第37条',
+    });
+
+    expect(parseExternalReference('322AC0000000049', map)).toEqual({
+      raw: '322AC0000000049',
+      lawId: '322AC0000000049',
+      articleNum: null,
+      label: '労働基準法',
+    });
+
+    expect(parseExternalReference('999AC0000000001#art_5', map)).toEqual({
+      raw: '999AC0000000001#art_5',
+      lawId: '999AC0000000001',
+      articleNum: '5',
+      label: '999AC0000000001 第5条',
+    });
   });
 });

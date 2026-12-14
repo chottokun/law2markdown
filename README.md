@@ -33,8 +33,8 @@ print(article["content"])  # 条文本文（Markdown）
 ### Web ビューワー＆分析ダッシュボード (GitHub Pages)
 `web/` 配下に、Hugging Face 上の `laws_articles.parquet`（および事前集計 JSON `laws_summary.json`）をブラウザ内の **DuckDB-Wasm** から直接クエリする静的 Web アプリ（[日本法令 Explorer](https://chottokun.github.io/law2markdown/)）を含んでいます。
 
-* **条文ビューワー**: 法令一覧フィルタ、階層ツリー目次、全法令横断キーワード検索、参照条文ジャンプ、RAG プロンプト用コピー
-* **参照ネットワーク**: Cytoscape.js による同一法令内の条文間参照グラフ（ハブ条文強調・孤立ノードフィルタ・ズーム操作・リンク・トレーサー）
+* **条文ビューワー**: 法令一覧フィルタ、階層ツリー目次、全法令横断キーワード検索、参照条文・他法令参照ジャンプ（`external_references` 対応・旧 Parquet スキーマ自動フォールバック）、RAG プロンプト用コピー
+* **参照ネットワーク**: Cytoscape.js による同一法令内の条文間参照グラフ（ハブ条文強調・孤立ノードフィルタ・ズーム操作・リンク・トレーサーおよび他法令参照リンク表示）
 * **新旧 Diff ビューワー**: 同一法令の複数バージョン（現行版・未施行改正版など）を行単位の差分で比較
 * **横断・法定用語辞典**: `defined_terms` に基づく主要定義用語ランキングおよび法令横断での定義規定比較
 * **アナリティクス & SQL Sandbox**: Chart.js による元号別分布・条文数/定義用語数ランキング、読み取り専用 SQL クエリ実行（CSV/JSON エクスポート対応）
@@ -61,8 +61,10 @@ npm run dev
   - 同封 CSV から公布日、施行日、改正情報、未施行フラグを抽出して統合。
 - **法探索（RAG）向け構造化**
   - **包含階層パス (`hierarchy_path`)**: 編・章・節・款・目をスコープに沿って追跡し、条文 Frontmatter に記載。
-  - **相互参照関係 (`outbound_references` / `inbound_references`)**: 相対参照（前条・次条）、明示参照（第〇条）、別表、政令委任を抽出し、双方向の参照関係を Frontmatter および末尾セクションに出力。
-  - **用語定義レジストリ (`definitions.md`)**: 「〜とは、〜をいう」「以下〜という」等の定義規定から専門用語と定義元条文を抽出し、一覧化。
+  - **高精度相互参照・他法令グラフ (`outbound_references` / `inbound_references` / `external_references`)**: 引用句 `「…」` マスキング、括弧深さ別コンテキスト継承、条・項・号の複合/相対/範囲参照、および 2 パス全法令横断インデックスによる他法令参照（法令番号・略称・施行令/施行規則の親法 `法`/`令` 自動推定）を解決し、双方向リンクを出力。
+  - **階層スコープ付き用語定義レジストリ (`definitions.md`)**: 「〜とは、〜をいう」「以下〜という」等の定義規定を編・章・節・款・目・条のスコープ単位で抽出し、条文ごとの有効定義を一覧化。
+  - **読替え・準用ルール構造化 (`yomikae.json`)**: 文中読替えおよび 3 列読替え表（`rowspan` 展開対応）を抽出し、ASIS 本文を保ったまま CLI / MCP から読替え適用済み仮想条文を決定論的に取得可能。
+  - **法令原本整合性監査 (`law2md audit`)**: 参照先不在・削除条文参照・読替え字句不一致・番号重複/逆転・括弧不対応・旧題名引用を検出・JSON レポート化。
   - **構文アンカーとオフセット (`child_anchors`)**: 項および号の行頭に `<a id="..."></a>` を配置し、Frontmatter に文字オフセット範囲（`start_offset`, `end_offset`）を記録。
 - **ファイル・ディレクトリ構成**
   - 1 条文 = 1 ファイル（`articles/art_001_第一条.md`）。
@@ -110,22 +112,32 @@ uv run law2md query get-article 労働基準法 1 -p 2 -d ./output
 # 上位階層および同一階層の条文一覧取得
 uv run law2md query get-hierarchy 労働基準法 1 -d ./output
 
-# 参照関係（参照先・被参照元）の走査
+# 参照関係（参照先・被参照元・他法令参照）の走査
 uv run law2md query trace-references 労働基準法 1 -d ./output
 
 # 法定用語の定義照会
 uv run law2md query lookup-term 労働基準法 労働者 -d ./output
+
+# 準用・読替え規定を適用した仮想条文の取得
+uv run law2md query resolve-yomikae 労働基準法 38 -d ./output
 ```
 
-### 4. MCP サーバー起動 (`mcp`)
+### 4. 法令原本の整合性監査 (`audit`)
 
-Claude Desktop 等の MCP クライアント向け stdio サーバーを起動します。
+```bash
+# 単一 XML または全法令 ZIP の原本整合性チェックと JSON レポート出力
+uv run law2md audit data/category.zip --json-out ./output/integrity_report.json
+```
+
+### 5. MCP サーバー起動 (`mcp`)
+
+Claude Desktop 等の MCP クライアント向け stdio サーバーを起動します（`get_article`, `get_hierarchy`, `trace_references`, `lookup_term`, `resolve_yomikae` の 5 ツールを提供）。
 
 ```bash
 uv run law2md mcp -d ./output
 ```
 
-### 5. データセット構築・Hugging Face 公開 (`dataset`)
+### 6. データセット構築・Hugging Face 公開 (`dataset`)
 
 主要基本法令（`--scope core`）または全法令（`--scope all`）の取得・変換・Parquet 出力・アーカイブ化・Hugging Face へのアップロードを行います。
 
@@ -146,7 +158,8 @@ output/
 ├── index.md                      # 全法令一覧目次
 ├── 労働基準法/                   # 法令フォルダ
 │   ├── index.md                  # 法令目次
-│   ├── definitions.md            # 用語定義一覧
+│   ├── definitions.md            # 用語定義一覧（階層スコープ対応）
+│   ├── yomikae.json              # 構造化読替えルール（読替え規定がある場合）
 │   ├── articles/                 # 条文フォルダ (1条文 = 1ファイル)
 │   │   ├── index.md              # 条文一覧
 │   │   ├── art_001_第一条.md

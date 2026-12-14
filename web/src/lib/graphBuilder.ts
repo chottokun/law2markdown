@@ -69,6 +69,45 @@ function formatShortArticleLabel(articleNum: string): string {
   return `第${parts[0]}条の${parts.slice(1).join('の')}`;
 }
 
+export interface ParsedExternalRef {
+  raw: string;
+  lawId: string;
+  articleNum: string | null;
+  label: string;
+}
+
+/**
+ * 他法令参照文字列（例: `322AC0000000049#art_032_第三十二条` や `#art_32_2`、`322AC0000000049`）を分解し表示ラベルを生成する。
+ */
+export function parseExternalReference(
+  raw: string,
+  lawTitleMap?: ReadonlyMap<string, string>,
+): ParsedExternalRef {
+  const idx = raw.indexOf('#art_');
+  let lawId = raw;
+  let articleNum: string | null = null;
+  if (idx >= 0) {
+    lawId = raw.slice(0, idx);
+    const frag = raw.slice(idx + 1);
+    const parsedFromKey = parseRefArticleKey(frag);
+    if (parsedFromKey) {
+      articleNum = parsedFromKey;
+    } else {
+      const rest = raw.slice(idx + '#art_'.length);
+      const match = /^(\d+(?:_\d+)*)/.exec(rest);
+      if (match) {
+        articleNum = match[1]
+          .split('_')
+          .map((p) => String(Number.parseInt(p, 10)))
+          .join('_');
+      }
+    }
+  }
+  const lawLabel = lawTitleMap?.get(lawId) ?? lawId;
+  const label = articleNum ? `${lawLabel} ${formatShortArticleLabel(articleNum)}` : lawLabel;
+  return { raw, lawId, articleNum, label };
+}
+
 /**
  * 法令内の条文サマリ一覧から Cytoscape.js 用のグラフノード・エッジ要素を構築する。
  */

@@ -67,6 +67,7 @@ def render_article_markdown(
     articles_map: dict[str, ArticleContent] | None = None,
     appendices_map: dict[str, AppdxContent] | None = None,
     definitions: list[Any] | None = None,
+    corpus_index: Any | None = None,
 ) -> str:
     """Render ArticleContent to Markdown body and populate art.child_anchors."""
     lines = []
@@ -125,8 +126,8 @@ def render_article_markdown(
     art.child_anchors = child_anchors
 
     # Supplemental reference section (ASIS body strictly preserved above)
-    has_refs = bool(art.outbound_references or art.inbound_references)
-    if has_refs and (articles_map or appendices_map):
+    has_refs = bool(art.outbound_references or art.inbound_references or art.external_references)
+    if has_refs and (articles_map or appendices_map or corpus_index):
         lines.append("\n---")
         lines.append("## 参照・関連規定\n")
 
@@ -148,6 +149,31 @@ def render_article_markdown(
                     lines.append(f"* [{ref_id}](./{ref_id}.md)")
             lines.append("")
 
+        if art.external_references:
+            lines.append("### 他法令への参照\n")
+            for ext_ref in art.external_references:
+                if "#" in ext_ref:
+                    ext_law_id, ext_art_id = ext_ref.split("#", 1)
+                else:
+                    ext_law_id, ext_art_id = ext_ref, ""
+                target_law = (
+                    corpus_index.resolve_by_id(ext_law_id) if corpus_index is not None else None
+                )
+                if target_law is not None and target_law.dir_name:
+                    if ext_art_id:
+                        art_lbl = target_law.article_titles.get(ext_art_id, ext_art_id)
+                        lines.append(
+                            f"* [{target_law.title} {art_lbl}]"
+                            f"(../../{target_law.dir_name}/articles/{ext_art_id}.md)"
+                        )
+                    else:
+                        lines.append(
+                            f"* [{target_law.title}](../../{target_law.dir_name}/index.md)"
+                        )
+                else:
+                    lines.append(f"* {ext_ref}")
+            lines.append("")
+
         if art.inbound_references:
             lines.append("### 被参照条文\n")
             for ref_id in art.inbound_references:
@@ -165,7 +191,9 @@ def render_article_markdown(
 
     # Supplemental definition section
     if art.referenced_terms:
-        defn_map = {d.term: d for d in definitions} if definitions else {}
+        from law2markdown.analyzer.definition import resolve_effective_definitions
+
+        defn_map = resolve_effective_definitions(art, definitions) if definitions else {}
         lines.append("\n---")
         lines.append("## 定義用語\n")
         for term in art.referenced_terms:
@@ -393,14 +421,23 @@ def render_definitions_markdown(meta: LawMetadata, definitions: list[Any]) -> st
         f"本法令（{meta.law_num_text}）における定義規定から抽出された法定用語一覧です。\n",
     ]
 
-    for d in sorted(definitions, key=lambda x: x.term):
-        anchor_tag = f'<a id="{d.term}"></a>'
+    term_counts: dict[str, int] = {}
+    for d in sorted(
+        definitions, key=lambda x: (x.term, getattr(x, "scope_level", "law"), x.article_id)
+    ):
+        count = term_counts.get(d.term, 0) + 1
+        term_counts[d.term] = count
+        anchor_id = d.term if count == 1 else f"{d.term}-{count}"
+        anchor_tag = f'<a id="{anchor_id}"></a>'
         lines.append(f"## {anchor_tag}{d.term}\n")
         lines.append(f"- **定義文**: {d.definition_text}")
         if d.article_id:
             art_label = d.article_title or d.article_id
             lines.append(f"- **定義条文**: [{art_label}](./articles/{d.article_id}.md)")
-        if d.scope:
+        scope_path = getattr(d, "scope_path", "")
+        if d.scope and scope_path:
+            lines.append(f"- **適用範囲**: {d.scope}（{scope_path}）")
+        elif d.scope:
             lines.append(f"- **適用範囲**: {d.scope}")
         lines.append("\n---\n")
 

@@ -21,12 +21,31 @@ let catalogCache: LawCatalogEntry[] | null = null;
 let analyticsCache: AnalyticsSummary | null = null;
 let topTermsCache: PopularTermEntry[] | null = null;
 let summaryFetchPromise: Promise<boolean> | null = null;
+let hasExternalReferencesColumn: boolean | null = null;
 
 export function resetQueryCaches(): void {
   catalogCache = null;
   analyticsCache = null;
   topTermsCache = null;
   summaryFetchPromise = null;
+  hasExternalReferencesColumn = null;
+}
+
+async function supportsExternalReferencesColumn(): Promise<boolean> {
+  if (hasExternalReferencesColumn !== null) {
+    return hasExternalReferencesColumn;
+  }
+  try {
+    const { conn } = await getDuckDb();
+    const table = await conn.query('DESCRIBE laws_articles');
+    const rows = table.toArray() as Record<string, unknown>[];
+    hasExternalReferencesColumn = rows.some(
+      (r) => String(r.column_name ?? '') === 'external_references',
+    );
+  } catch {
+    hasExternalReferencesColumn = false;
+  }
+  return hasExternalReferencesColumn;
 }
 
 async function tryLoadRemoteSummary(): Promise<boolean> {
@@ -148,7 +167,9 @@ export async function fetchLawCatalog(): Promise<LawCatalogEntry[]> {
  * 指定法令の条文一覧（本文以外のメタデータ・参照関係・定義用語）を取得する。
  */
 export async function fetchLawArticles(lawId: string): Promise<ArticleSummary[]> {
+  const hasExt = await supportsExternalReferencesColumn();
   const { conn } = await getDuckDb();
+  const extSelect = hasExt ? ',\n      external_references' : '';
   const stmt = await conn.prepare(`
     SELECT
       law_id,
@@ -156,7 +177,7 @@ export async function fetchLawArticles(lawId: string): Promise<ArticleSummary[]>
       hierarchy_path,
       title,
       outbound_references,
-      inbound_references,
+      inbound_references${extSelect},
       defined_terms
     FROM laws_articles
     WHERE law_id = ?
@@ -174,6 +195,7 @@ export async function fetchLawArticles(lawId: string): Promise<ArticleSummary[]>
       title: String(row.title ?? ''),
       outbound_references: toStringArray(row.outbound_references),
       inbound_references: toStringArray(row.inbound_references),
+      external_references: hasExt ? toStringArray(row.external_references) : [],
       defined_terms: toStringArray(row.defined_terms),
     }));
 
@@ -206,7 +228,9 @@ export async function fetchArticleDetail(
   lawId: string,
   articleNum: string,
 ): Promise<ArticleDetail | null> {
+  const hasExt = await supportsExternalReferencesColumn();
   const { conn } = await getDuckDb();
+  const extSelect = hasExt ? ',\n      external_references' : '';
   const stmt = await conn.prepare(`
     SELECT
       law_id,
@@ -217,7 +241,7 @@ export async function fetchArticleDetail(
       title,
       content,
       outbound_references,
-      inbound_references,
+      inbound_references${extSelect},
       defined_terms,
       child_anchors_json
     FROM laws_articles
@@ -240,6 +264,7 @@ export async function fetchArticleDetail(
       content: String(row.content ?? ''),
       outbound_references: toStringArray(row.outbound_references),
       inbound_references: toStringArray(row.inbound_references),
+      external_references: hasExt ? toStringArray(row.external_references) : [],
       defined_terms: toStringArray(row.defined_terms),
       child_anchors_json: String(row.child_anchors_json ?? '[]'),
     };

@@ -2,7 +2,11 @@ import cytoscape, { type Core, type NodeSingular } from 'cytoscape';
 import { BookOpen, Maximize2, Search, ZoomIn, ZoomOut } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { CORE_LAWS } from '../lib/constants';
-import { buildLawGraphElements, parseRefArticleKey } from '../lib/graphBuilder';
+import {
+  buildLawGraphElements,
+  parseExternalReference,
+  parseRefArticleKey,
+} from '../lib/graphBuilder';
 import { fetchLawArticles } from '../lib/queries';
 import type { ArticleSummary, LawCatalogEntry } from '../lib/types';
 
@@ -11,7 +15,7 @@ interface GraphTabProps {
   selectedLawId: string | null;
   selectedArticleNum: string | null;
   onSelectLaw: (lawId: string, articleNum?: string) => void;
-  onOpenInViewer: (lawId: string, articleNum: string) => void;
+  onOpenInViewer: (lawId: string, articleNum?: string) => void;
 }
 
 type LayoutKind = 'cose' | 'concentric' | 'breadthfirst';
@@ -33,6 +37,11 @@ export function GraphTab({
   const [hideIsolated, setHideIsolated] = useState(false);
   const [nodeSearch, setNodeSearch] = useState('');
   const [focusedArticleNum, setFocusedArticleNum] = useState<string | null>(selectedArticleNum);
+
+  const lawTitleMap = useMemo(
+    () => new Map(catalog.map((l) => [l.law_id, l.law_title])),
+    [catalog],
+  );
 
   useEffect(() => {
     setFocusedArticleNum(selectedArticleNum);
@@ -547,6 +556,36 @@ export function GraphTab({
                 )}
               </div>
             </div>
+
+            {(focusedArticle.external_references?.length ?? 0) > 0 && (
+              <div>
+                <div style={{ fontSize: '0.8rem', color: '#fbbf24', marginBottom: '0.35rem' }}>
+                  他法令参照 ({focusedArticle.external_references?.length ?? 0})
+                </div>
+                <div className="chip-row">
+                  {(focusedArticle.external_references ?? []).map((ref) => {
+                    const parsed = parseExternalReference(ref, lawTitleMap);
+                    const hasLaw = lawTitleMap.has(parsed.lawId);
+                    return hasLaw ? (
+                      <button
+                        key={ref}
+                        type="button"
+                        className="chip amber"
+                        onClick={() =>
+                          onOpenInViewer(parsed.lawId, parsed.articleNum ?? undefined)
+                        }
+                      >
+                        {parsed.label}
+                      </button>
+                    ) : (
+                      <span key={ref} className="chip amber">
+                        {parsed.label}
+                      </span>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
         ) : (
           <div className="empty-state" style={{ padding: '1rem 0' }}>

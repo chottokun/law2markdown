@@ -35,6 +35,7 @@ def validate_directory_links(root_dir: str | Path) -> ValidationReport:
 
     # Regex to find markdown links: [text](link) excluding external URLs or anchor-only links
     link_pattern = re.compile(r"\[([^\]]*)\]\(([^)]+)\)")
+    exists_cache: dict[Path, bool] = {}
 
     for md_file in root_path.rglob("*.md"):
         report.total_files_checked += 1
@@ -74,8 +75,12 @@ def validate_directory_links(root_dir: str | Path) -> ValidationReport:
 
             # Resolve target relative to current md_file's parent directory
             resolved_target = (md_file.parent / target_decoded).resolve()
+            exists = exists_cache.get(resolved_target)
+            if exists is None:
+                exists = resolved_target.exists()
+                exists_cache[resolved_target] = exists
 
-            if not resolved_target.exists():
+            if not exists:
                 report.broken_links.append(
                     (str(rel_file_path), raw_target, "Target file does not exist")
                 )
