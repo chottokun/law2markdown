@@ -8,7 +8,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { CORE_LAWS } from '../lib/constants';
-import { parseRefArticleKey } from '../lib/graphBuilder';
+import { parseExternalReference, parseRefArticleKey } from '../lib/graphBuilder';
 import { buildHierarchyTree, type HierarchyNode } from '../lib/hierarchyTree';
 import { fetchArticleDetail, fetchLawArticles, searchArticles } from '../lib/queries';
 import { renderSafeMarkdown, stripHtmlTags } from '../lib/sanitize';
@@ -135,6 +135,10 @@ export function ViewerTab({
     );
   }, [articles, tocFilter]);
 
+  const lawTitleMap = useMemo(
+    () => new Map(catalog.map((l) => [l.law_id, l.law_title])),
+    [catalog],
+  );
   const tree = useMemo(() => buildHierarchyTree(filteredArticles), [filteredArticles]);
 
   const articleNumSet = useMemo(
@@ -544,6 +548,34 @@ export function ViewerTab({
                     </div>
                   )}
                 </div>
+
+                {(detail.external_references?.length ?? 0) > 0 && (
+                  <div>
+                    <h4>他法令参照 ({detail.external_references?.length ?? 0})</h4>
+                    <div className="chip-row">
+                      {(detail.external_references ?? []).map((ref) => {
+                        const parsed = parseExternalReference(ref, lawTitleMap);
+                        const hasLaw = lawTitleMap.has(parsed.lawId);
+                        return hasLaw ? (
+                          <button
+                            key={ref}
+                            type="button"
+                            className="chip amber"
+                            onClick={() =>
+                              onSelectLaw(parsed.lawId, parsed.articleNum ?? undefined)
+                            }
+                          >
+                            {parsed.label}
+                          </button>
+                        ) : (
+                          <span key={ref} className="chip amber">
+                            {parsed.label}
+                          </span>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
             </article>
           )}

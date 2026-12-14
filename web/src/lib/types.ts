@@ -16,6 +16,7 @@ export interface ArticleSummary {
   title: string;
   outbound_references: string[];
   inbound_references: string[];
+  external_references?: string[];
   defined_terms: string[];
 }
 

@@ -22,6 +22,8 @@ vi.mock('./duckdb', () => ({
 
 import {
   fetchAnalyticsSummary,
+  fetchArticleDetail,
+  fetchLawArticles,
   fetchLawCatalog,
   resetQueryCaches,
   searchDefinedTerms,
@@ -141,5 +143,110 @@ describe('queries remote summary fast-path and DuckDB fallback', () => {
     expect(hits).toHaveLength(1);
     expect(hits[0].matched_terms).toEqual(['労働者']);
     expect(hits[0].snippet).toBe('この法律で労働者とは...');
+  });
+
+  it('includes external_references when DESCRIBE laws_articles reports the column', async () => {
+    queryMock.mockResolvedValueOnce({
+      toArray: () => [
+        { column_name: 'law_id' },
+        { column_name: 'external_references' },
+      ],
+    });
+    const listQuery = vi.fn(async () => ({
+      toArray: () => [
+        {
+          law_id: '501M60000000030',
+          article_num: '1',
+          hierarchy_path: '規則 > 第一条',
+          title: '規則 第一条',
+          outbound_references: [],
+          inbound_references: [],
+          external_references: ['322AC0000000049#art_032_第三十二条'],
+          defined_terms: [],
+        },
+      ],
+    }));
+    const listClose = vi.fn(async () => undefined);
+    const detailQuery = vi.fn(async () => ({
+      toArray: () => [
+        {
+          law_id: '501M60000000030',
+          law_num: '令和元年省令第三十号',
+          law_title: '規則',
+          article_num: '1',
+          hierarchy_path: '規則 > 第一条',
+          title: '規則 第一条',
+          content: '本文',
+          outbound_references: [],
+          inbound_references: [],
+          external_references: ['322AC0000000049#art_032_第三十二条'],
+          defined_terms: [],
+          child_anchors_json: '[]',
+        },
+      ],
+    }));
+    const detailClose = vi.fn(async () => undefined);
+    prepareMock
+      .mockResolvedValueOnce({ query: listQuery, close: listClose })
+      .mockResolvedValueOnce({ query: detailQuery, close: detailClose });
+
+    const articles = await fetchLawArticles('501M60000000030');
+    const detail = await fetchArticleDetail('501M60000000030', '1');
+
+    expect(queryMock).toHaveBeenCalledWith('DESCRIBE laws_articles');
+    expect(prepareMock.mock.calls[0][0]).toContain('external_references');
+    expect(prepareMock.mock.calls[1][0]).toContain('external_references');
+    expect(articles[0].external_references).toEqual(['322AC0000000049#art_032_第三十二条']);
+    expect(detail?.external_references).toEqual(['322AC0000000049#art_032_第三十二条']);
+  });
+
+  it('falls back cleanly without selecting external_references on legacy Parquet schemas', async () => {
+    queryMock.mockResolvedValueOnce({
+      toArray: () => [{ column_name: 'law_id' }, { column_name: 'title' }],
+    });
+    const listQuery = vi.fn(async () => ({
+      toArray: () => [
+        {
+          law_id: '322AC0000000049',
+          article_num: '1',
+          hierarchy_path: '法 > 第一条',
+          title: '法 第一条',
+          outbound_references: [],
+          inbound_references: [],
+          defined_terms: [],
+        },
+      ],
+    }));
+    const listClose = vi.fn(async () => undefined);
+    const detailQuery = vi.fn(async () => ({
+      toArray: () => [
+        {
+          law_id: '322AC0000000049',
+          law_num: '昭和二十二年法律第四十九号',
+          law_title: '法',
+          article_num: '1',
+          hierarchy_path: '法 > 第一条',
+          title: '法 第一条',
+          content: '本文',
+          outbound_references: [],
+          inbound_references: [],
+          defined_terms: [],
+          child_anchors_json: '[]',
+        },
+      ],
+    }));
+    const detailClose = vi.fn(async () => undefined);
+    prepareMock
+      .mockResolvedValueOnce({ query: listQuery, close: listClose })
+      .mockResolvedValueOnce({ query: detailQuery, close: detailClose });
+
+    const articles = await fetchLawArticles('322AC0000000049');
+    const detail = await fetchArticleDetail('322AC0000000049', '1');
+
+    expect(queryMock).toHaveBeenCalledTimes(1);
+    expect(prepareMock.mock.calls[0][0]).not.toContain('external_references');
+    expect(prepareMock.mock.calls[1][0]).not.toContain('external_references');
+    expect(articles[0].external_references).toEqual([]);
+    expect(detail?.external_references).toEqual([]);
   });
 });
