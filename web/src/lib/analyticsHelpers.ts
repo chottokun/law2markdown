@@ -49,3 +49,48 @@ export function deduplicateLawRanking<
 
   return result;
 }
+
+export const LAW_TYPE_ORDER = [
+  '憲法',
+  '法律',
+  '政令',
+  '勅令',
+  '府省令',
+  '規則',
+  'その他',
+] as const;
+
+/**
+ * 法令番号文字列から法令種別（憲法・法律・政令・勅令・府省令・規則・その他）を判定する。
+ */
+export function classifyLawTypeFromLawNum(lawNum: string): string {
+  if (lawNum.includes('憲法')) return '憲法';
+  if (lawNum.includes('法律')) return '法律';
+  if (lawNum.includes('政令')) return '政令';
+  if (lawNum.includes('勅令')) return '勅令';
+  if (
+    lawNum.includes('府省令') ||
+    lawNum.includes('省令') ||
+    lawNum.includes('府令') ||
+    lawNum.includes('庁令')
+  ) {
+    return '府省令';
+  }
+  if (lawNum.includes('規則')) return '規則';
+  return 'その他';
+}
+
+/**
+ * カタログ（基本法令単位に重複集約済み）から法令種別ごとの件数を算出する。
+ */
+export function computeLawTypeDistribution(
+  catalog: LawCatalogEntry[],
+): { lawType: string; count: number }[] {
+  const unique = deduplicateLawCatalog(catalog);
+  const counts = new Map<string, number>(LAW_TYPE_ORDER.map((t) => [t, 0]));
+  for (const law of unique) {
+    const t = classifyLawTypeFromLawNum(law.law_num);
+    counts.set(t, (counts.get(t) ?? 0) + 1);
+  }
+  return LAW_TYPE_ORDER.map((lawType) => ({ lawType, count: counts.get(lawType) ?? 0 }));
+}

@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
+  classifyLawTypeFromLawNum,
+  computeLawTypeDistribution,
   deduplicateLawCatalog,
   deduplicateLawRanking,
   getBaseLawKey,
@@ -59,5 +61,40 @@ describe('deduplicateLawRanking', () => {
 
     const top = deduplicateLawRanking(rows, 2);
     expect(top.map((r) => r.law_title)).toEqual(['金融商品取引法', '電波法施行規則']);
+  });
+});
+
+describe('classifyLawTypeFromLawNum & computeLawTypeDistribution', () => {
+  it('classifies law_num strings and computes deduplicated distribution', () => {
+    expect(classifyLawTypeFromLawNum('昭和二十一年憲法')).toBe('憲法');
+    expect(classifyLawTypeFromLawNum('昭和二十二年法律第四十九号')).toBe('法律');
+    expect(classifyLawTypeFromLawNum('昭和六十一年政令第九十五号')).toBe('政令');
+    expect(classifyLawTypeFromLawNum('昭和二十二年厚生省令第一号')).toBe('府省令');
+    expect(classifyLawTypeFromLawNum('令和元年人事院規則一―〇')).toBe('規則');
+    expect(classifyLawTypeFromLawNum('その他文書')).toBe('その他');
+
+    const dist = computeLawTypeDistribution([
+      {
+        law_id: '322AC0000000049_20250401_001',
+        law_num: '昭和二十二年法律第四十九号',
+        law_title: '労働基準法',
+        article_count: 100,
+      },
+      {
+        law_id: '322AC0000000049_20260401_002',
+        law_num: '昭和二十二年法律第四十九号',
+        law_title: '労働基準法',
+        article_count: 101,
+      },
+      {
+        law_id: '361CO0000000095',
+        law_num: '昭和六十一年政令第九十五号',
+        law_title: '労働者派遣法施行令',
+        article_count: 10,
+      },
+    ]);
+    const map = new Map(dist.map((d) => [d.lawType, d.count]));
+    expect(map.get('法律')).toBe(1);
+    expect(map.get('政令')).toBe(1);
   });
 });

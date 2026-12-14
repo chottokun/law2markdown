@@ -1,8 +1,12 @@
-import { deduplicateLawCatalog, deduplicateLawRanking } from './analyticsHelpers';
-import { getBaseLawKey } from './analyticsHelpers';
-import { SUMMARY_JSON_URL } from './constants';
+import {
+  classifyLawTypeFromLawNum,
+  deduplicateLawCatalog,
+  deduplicateLawRanking,
+  getBaseLawKey,
+} from './analyticsHelpers';
+import { INTEGRITY_JSON_URL, SUMMARY_JSON_URL } from './constants';
 import { getDuckDb } from './duckdb';
-import { extractEraFromLawNum } from './graphBuilder';
+import { extractEraFromLawNum, parseExternalReference } from './graphBuilder';
 import { stripHtmlTags } from './sanitize';
 import { validateReadOnlySql } from './sqlSafety';
 import type {
@@ -10,42 +14,60 @@ import type {
   ArticleContentRow,
   ArticleDetail,
   ArticleSummary,
+  ExternalInboundHit,
+  IntegrityIssueItem,
+  IntegrityLawStat,
+  IntegritySummary,
   LawCatalogEntry,
+  MacroGraphData,
+  MacroGraphEdge,
+  MacroGraphNode,
   PopularTermEntry,
   SearchResultEntry,
   SqlQueryResult,
   TermDefinitionHit,
 } from './types';
 
+interface TableCapabilities {
+  hasExternalReferences: boolean;
+  hasYomikaeRules: boolean;
+}
+
 let catalogCache: LawCatalogEntry[] | null = null;
 let analyticsCache: AnalyticsSummary | null = null;
 let topTermsCache: PopularTermEntry[] | null = null;
 let summaryFetchPromise: Promise<boolean> | null = null;
-let hasExternalReferencesColumn: boolean | null = null;
+let tableCapabilities: TableCapabilities | null = null;
+let macroGraphCache: MacroGraphData | null = null;
+let integritySummaryCache: IntegritySummary | null | undefined = undefined;
 
 export function resetQueryCaches(): void {
   catalogCache = null;
   analyticsCache = null;
   topTermsCache = null;
   summaryFetchPromise = null;
-  hasExternalReferencesColumn = null;
+  tableCapabilities = null;
+  macroGraphCache = null;
+  integritySummaryCache = undefined;
 }
 
-async function supportsExternalReferencesColumn(): Promise<boolean> {
-  if (hasExternalReferencesColumn !== null) {
-    return hasExternalReferencesColumn;
+async function getTableCapabilities(): Promise<TableCapabilities> {
+  if (tableCapabilities !== null) {
+    return tableCapabilities;
   }
   try {
     const { conn } = await getDuckDb();
     const table = await conn.query('DESCRIBE laws_articles');
     const rows = table.toArray() as Record<string, unknown>[];
-    hasExternalReferencesColumn = rows.some(
-      (r) => String(r.column_name ?? '') === 'external_references',
-    );
+    const colNames = new Set(rows.map((r) => String(r.column_name ?? '')));
+    tableCapabilities = {
+      hasExternalReferences: colNames.has('external_references'),
+      hasYomikaeRules: colNames.has('yomikae_rules_json'),
+    };
   } catch {
-    hasExternalReferencesColumn = false;
+    tableCapabilities = { hasExternalReferences: false, hasYomikaeRules: false };
   }
-  return hasExternalReferencesColumn;
+  return tableCapabilities;
 }
 
 async function tryLoadRemoteSummary(): Promise<boolean> {
@@ -66,6 +88,7 @@ async function tryLoadRemoteSummary(): Promise<boolean> {
       const payload = (await res.json()) as {
         catalog?: LawCatalogEntry[];
         analytics?: AnalyticsSummary;
+        macroGraph?: MacroGraphData;
       };
       if (
         !Array.isArray(payload?.catalog) ||
@@ -76,6 +99,13 @@ async function tryLoadRemoteSummary(): Promise<boolean> {
       }
       catalogCache = payload.catalog;
       analyticsCache = payload.analytics;
+      if (
+        payload.macroGraph &&
+        Array.isArray(payload.macroGraph.nodes) &&
+        Array.isArray(payload.macroGraph.edges)
+      ) {
+        macroGraphCache = payload.macroGraph;
+      }
       return true;
     } catch {
       return false;
@@ -167,9 +197,9 @@ export async function fetchLawCatalog(): Promise<LawCatalogEntry[]> {
  * 指定法令の条文一覧（本文以外のメタデータ・参照関係・定義用語）を取得する。
  */
 export async function fetchLawArticles(lawId: string): Promise<ArticleSummary[]> {
-  const hasExt = await supportsExternalReferencesColumn();
+  const caps = await getTableCapabilities();
   const { conn } = await getDuckDb();
-  const extSelect = hasExt ? ',\n      external_references' : '';
+  const extSelect = caps.hasExternalReferences ? ',\n      external_references' : '';
   const stmt = await conn.prepare(`
     SELECT
       law_id,
@@ -195,7 +225,9 @@ export async function fetchLawArticles(lawId: string): Promise<ArticleSummary[]>
       title: String(row.title ?? ''),
       outbound_references: toStringArray(row.outbound_references),
       inbound_references: toStringArray(row.inbound_references),
-      external_references: hasExt ? toStringArray(row.external_references) : [],
+      external_references: caps.hasExternalReferences
+        ? toStringArray(row.external_references)
+        : [],
       defined_terms: toStringArray(row.defined_terms),
     }));
 
@@ -228,9 +260,10 @@ export async function fetchArticleDetail(
   lawId: string,
   articleNum: string,
 ): Promise<ArticleDetail | null> {
-  const hasExt = await supportsExternalReferencesColumn();
+  const caps = await getTableCapabilities();
   const { conn } = await getDuckDb();
-  const extSelect = hasExt ? ',\n      external_references' : '';
+  const extSelect = caps.hasExternalReferences ? ',\n      external_references' : '';
+  const yomikaeSelect = caps.hasYomikaeRules ? ',\n      yomikae_rules_json' : '';
   const stmt = await conn.prepare(`
     SELECT
       law_id,
@@ -243,7 +276,7 @@ export async function fetchArticleDetail(
       outbound_references,
       inbound_references${extSelect},
       defined_terms,
-      child_anchors_json
+      child_anchors_json${yomikaeSelect}
     FROM laws_articles
     WHERE law_id = ? AND article_num = ?
     LIMIT 1
@@ -264,9 +297,14 @@ export async function fetchArticleDetail(
       content: String(row.content ?? ''),
       outbound_references: toStringArray(row.outbound_references),
       inbound_references: toStringArray(row.inbound_references),
-      external_references: hasExt ? toStringArray(row.external_references) : [],
+      external_references: caps.hasExternalReferences
+        ? toStringArray(row.external_references)
+        : [],
       defined_terms: toStringArray(row.defined_terms),
       child_anchors_json: String(row.child_anchors_json ?? '[]'),
+      yomikae_rules_json: caps.hasYomikaeRules
+        ? String(row.yomikae_rules_json ?? '[]')
+        : '[]',
     };
   } finally {
     await stmt.close();
@@ -579,5 +617,362 @@ export async function searchDefinedTerms(
     return results;
   } finally {
     await stmt.close();
+  }
+}
+
+/**
+ * 指定法令（または特定条文）を他法令から参照している外部条文（external_references）を逆引き取得する。
+ * 旧 Parquet スキーマで external_references 列がない場合は空配列を返す。
+ */
+export async function fetchExternalInboundReferences(
+  lawId: string,
+  articleNum?: string,
+  limit = 40,
+): Promise<ExternalInboundHit[]> {
+  const caps = await getTableCapabilities();
+  if (!caps.hasExternalReferences) {
+    return [];
+  }
+
+  const baseId = getBaseLawKey(lawId, '', '');
+  if (!baseId) return [];
+  const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+  const pattern = `%${escapeLikePattern(baseId)}%`;
+
+  const { conn } = await getDuckDb();
+  const stmt = await conn.prepare(`
+    SELECT
+      law_id,
+      law_title,
+      article_num,
+      title,
+      external_references
+    FROM laws_articles
+    WHERE LEN(external_references) > 0
+      AND array_to_string(external_references, ' || ') LIKE ? ESCAPE '\\'
+      AND split_part(law_id, '_', 1) <> ?
+      AND article_num IS NOT NULL
+      AND TRIM(article_num) <> ''
+    LIMIT 250
+  `);
+
+  try {
+    const table = await stmt.query(pattern, baseId);
+    const rows = table.toArray() as Record<string, unknown>[];
+    const seen = new Set<string>();
+    const hits: ExternalInboundHit[] = [];
+
+    for (const row of rows) {
+      const refs = toStringArray(row.external_references);
+      const matched = refs.find((ref) => {
+        const parsed = parseExternalReference(ref);
+        if (getBaseLawKey(parsed.lawId, '', '') !== baseId) return false;
+        if (!articleNum) return true;
+        return parsed.articleNum === null || parsed.articleNum === articleNum;
+      });
+      if (!matched) continue;
+
+      const hitLawId = String(row.law_id ?? '');
+      const hitArtNum = String(row.article_num ?? '');
+      const dedupeKey = `${hitLawId}::${hitArtNum}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+
+      hits.push({
+        law_id: hitLawId,
+        law_title: String(row.law_title ?? ''),
+        article_num: hitArtNum,
+        title: String(row.title ?? ''),
+        matched_ref: matched,
+      });
+      if (hits.length >= safeLimit) break;
+    }
+
+    return hits;
+  } finally {
+    await stmt.close();
+  }
+}
+
+/**
+ * 法令単位の相互参照集計グラフ（MacroGraphData）を取得する。
+ * laws_summary.json に含まれる場合はそれを利用し、無ければ DuckDB から動的集計する。
+ */
+export async function fetchMacroGraph(): Promise<MacroGraphData | null> {
+  await tryLoadRemoteSummary();
+  if (macroGraphCache) {
+    return macroGraphCache;
+  }
+
+  const caps = await getTableCapabilities();
+  if (!caps.hasExternalReferences) {
+    return null;
+  }
+
+  try {
+    const catalog = await fetchLawCatalog();
+    const uniqueLaws = deduplicateLawCatalog(catalog);
+    const primaryById = new Map<string, LawCatalogEntry>();
+    const primaryIdByBase = new Map<string, string>();
+    for (const law of uniqueLaws) {
+      primaryById.set(law.law_id, law);
+      primaryIdByBase.set(getBaseLawKey(law.law_id, law.law_num, law.law_title), law.law_id);
+    }
+
+    const { conn } = await getDuckDb();
+    const table = await conn.query(`
+      SELECT
+        src_law_id,
+        target_raw,
+        COUNT(*) AS weight
+      FROM (
+        SELECT
+          law_id AS src_law_id,
+          split_part(UNNEST(external_references), '#', 1) AS target_raw
+        FROM laws_articles
+        WHERE LEN(external_references) > 0
+      )
+      WHERE target_raw <> ''
+      GROUP BY src_law_id, target_raw
+      ORDER BY weight DESC
+      LIMIT 3000
+    `);
+
+    const edgeMap = new Map<string, MacroGraphEdge>();
+    const inWeights = new Map<string, number>();
+    const outWeights = new Map<string, number>();
+
+    for (const row of table.toArray() as Record<string, unknown>[]) {
+      const srcBase = getBaseLawKey(String(row.src_law_id ?? ''), '', '');
+      const tgtBase = getBaseLawKey(String(row.target_raw ?? ''), '', '');
+      const srcPrimary = primaryIdByBase.get(srcBase);
+      const tgtPrimary = primaryIdByBase.get(tgtBase);
+      const w = toNumber(row.weight);
+      if (!srcPrimary || !tgtPrimary || srcPrimary === tgtPrimary || w <= 0) continue;
+
+      const key = `${srcPrimary}=>${tgtPrimary}`;
+      const existing = edgeMap.get(key);
+      if (existing) {
+        existing.weight += w;
+      } else {
+        edgeMap.set(key, { source: srcPrimary, target: tgtPrimary, weight: w });
+      }
+      inWeights.set(tgtPrimary, (inWeights.get(tgtPrimary) ?? 0) + w);
+      outWeights.set(srcPrimary, (outWeights.get(srcPrimary) ?? 0) + w);
+    }
+
+    const activeIds = Array.from(new Set([...inWeights.keys(), ...outWeights.keys()]))
+      .sort((a, b) => {
+        const degDiff =
+          (inWeights.get(b) ?? 0) +
+          (outWeights.get(b) ?? 0) -
+          ((inWeights.get(a) ?? 0) + (outWeights.get(a) ?? 0));
+        return degDiff || a.localeCompare(b);
+      })
+      .slice(0, 200);
+
+    const activeSet = new Set(activeIds);
+    const nodes: MacroGraphNode[] = activeIds
+      .map((pid) => {
+        const meta = primaryById.get(pid);
+        if (!meta) return null;
+        return {
+          law_id: meta.law_id,
+          law_title: meta.law_title,
+          law_num: meta.law_num,
+          law_type: classifyLawTypeFromLawNum(meta.law_num),
+          article_count: meta.article_count,
+          in_weight: inWeights.get(pid) ?? 0,
+          out_weight: outWeights.get(pid) ?? 0,
+        };
+      })
+      .filter((n): n is MacroGraphNode => n !== null);
+
+    const edges = Array.from(edgeMap.values())
+      .filter((e) => activeSet.has(e.source) && activeSet.has(e.target))
+      .sort((a, b) => b.weight - a.weight)
+      .slice(0, 1500);
+
+    macroGraphCache = { nodes, edges };
+    return macroGraphCache;
+  } catch {
+    return null;
+  }
+}
+
+const KANJI_DIGITS: Record<string, number> = {
+  〇: 0,
+  零: 0,
+  一: 1,
+  二: 2,
+  三: 3,
+  四: 4,
+  五: 5,
+  六: 6,
+  七: 7,
+  八: 8,
+  九: 9,
+};
+
+const KANJI_UNITS: Record<string, number> = {
+  十: 10,
+  百: 100,
+  千: 1000,
+  万: 10000,
+};
+
+function kanjiToInt(kStr: string): number {
+  if (!kStr) return 0;
+  if (/^\d+$/.test(kStr)) return Number.parseInt(kStr, 10);
+  if (Array.from(kStr).every((ch) => ch in KANJI_DIGITS)) {
+    return Array.from(kStr).reduce((acc, ch) => acc * 10 + KANJI_DIGITS[ch], 0);
+  }
+  let total = 0;
+  let sectionVal = 0;
+  let currDigit = 1;
+  let digitSet = false;
+  for (const ch of kStr) {
+    if (ch in KANJI_DIGITS) {
+      currDigit = KANJI_DIGITS[ch];
+      digitSet = true;
+    } else if (ch in KANJI_UNITS) {
+      const unit = KANJI_UNITS[ch];
+      if (unit === 10000) {
+        sectionVal += digitSet ? currDigit : 1;
+        total += sectionVal * 10000;
+        sectionVal = 0;
+        currDigit = 1;
+        digitSet = false;
+      } else {
+        if (!digitSet) currDigit = 1;
+        sectionVal += currDigit * unit;
+        currDigit = 0;
+        digitSet = false;
+      }
+    }
+  }
+  if (digitSet) sectionVal += currDigit;
+  return total + sectionVal;
+}
+
+function extractArticleNumFromLocation(loc: string): string {
+  const m = /第([〇零一二三四五六七八九十百千万\d]+)条((?:の[〇零一二三四五六七八九十百千万\d]+)*)/.exec(
+    loc,
+  );
+  if (!m) return '';
+  const parts = [String(kanjiToInt(m[1]))];
+  if (m[2]) {
+    for (const sub of m[2].matchAll(/の([〇零一二三四五六七八九十百千万\d]+)/g)) {
+      parts.push(String(kanjiToInt(sub[1])));
+    }
+  }
+  return parts.join('_');
+}
+
+/**
+ * Hugging Face の `laws_integrity.json` またはローカル CLI `law2md audit --json-out` 出力を正規化する。
+ */
+export function parseIntegrityJsonPayload(raw: unknown): IntegritySummary | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.laws_checked !== 'number' || !Array.isArray(obj.issues)) {
+    return null;
+  }
+
+  const issues: IntegrityIssueItem[] = [];
+  const computedCounts: Record<string, number> = {};
+  const byLaw = new Map<string, IntegrityLawStat>();
+
+  for (const item of obj.issues) {
+    if (!item || typeof item !== 'object') continue;
+    const r = item as Record<string, unknown>;
+    const category = String(r.category ?? 'unknown');
+    const severity = String(r.severity ?? 'warning');
+    const lawId = String(r.law_id ?? '');
+    const lawTitle = String(r.law_title ?? '');
+    const location = String(r.location ?? '');
+    const rawArtNum = typeof r.article_num === 'string' ? r.article_num : '';
+    const articleNum = rawArtNum || extractArticleNumFromLocation(location);
+
+    issues.push({
+      category,
+      severity,
+      law_id: lawId,
+      law_title: lawTitle,
+      location,
+      article_num: articleNum,
+      message: String(r.message ?? ''),
+      evidence: String(r.evidence ?? ''),
+    });
+
+    computedCounts[category] = (computedCounts[category] ?? 0) + 1;
+    let stat = byLaw.get(lawId);
+    if (!stat) {
+      stat = { law_id: lawId, law_title: lawTitle, total: 0, by_category: {} };
+      byLaw.set(lawId, stat);
+    }
+    stat.total += 1;
+    stat.by_category[category] = (stat.by_category[category] ?? 0) + 1;
+  }
+
+  const countsByCategory =
+    obj.counts_by_category &&
+    typeof obj.counts_by_category === 'object' &&
+    !Array.isArray(obj.counts_by_category)
+      ? Object.fromEntries(
+          Object.entries(obj.counts_by_category as Record<string, unknown>).map(([k, v]) => [
+            k,
+            toNumber(v),
+          ]),
+        )
+      : computedCounts;
+
+  const topLaws: IntegrityLawStat[] = Array.isArray(obj.top_laws)
+    ? (obj.top_laws as IntegrityLawStat[])
+    : Array.from(byLaw.values())
+        .sort((a, b) => b.total - a.total || a.law_id.localeCompare(b.law_id))
+        .slice(0, 50);
+
+  return {
+    generated_at: typeof obj.generated_at === 'string' ? obj.generated_at : '',
+    laws_checked: obj.laws_checked,
+    articles_checked: toNumber(obj.articles_checked),
+    total_issues:
+      typeof obj.total_issues === 'number' ? obj.total_issues : issues.length,
+    counts_by_category: countsByCategory,
+    top_laws: topLaws,
+    issues,
+  };
+}
+
+/**
+ * Hugging Face 上の原本整合性監査サマリー (`laws_integrity.json`) を取得する。
+ * 未公開 (404) や通信失敗時は null を返す。
+ */
+export async function fetchIntegritySummary(): Promise<IntegritySummary | null> {
+  if (integritySummaryCache !== undefined) {
+    return integritySummaryCache;
+  }
+  if (typeof fetch !== 'function') {
+    integritySummaryCache = null;
+    return null;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4000);
+  try {
+    const res = await fetch(INTEGRITY_JSON_URL, { signal: controller.signal });
+    if (!res.ok) {
+      integritySummaryCache = null;
+      return null;
+    }
+    const raw = await res.json();
+    integritySummaryCache = parseIntegrityJsonPayload(raw);
+    return integritySummaryCache;
+  } catch {
+    integritySummaryCache = null;
+    return null;
+  } finally {
+    clearTimeout(timer);
   }
 }

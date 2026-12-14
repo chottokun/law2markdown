@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildCrossLawEgoElements,
   buildLawGraphElements,
+  buildMacroGraphElements,
   extractEraFromLawNum,
   parseExternalReference,
   parseRefArticleKey,
@@ -196,5 +198,100 @@ describe('parseExternalReference', () => {
       articleNum: '5',
       label: '999AC0000000001 第5条',
     });
+  });
+});
+
+describe('buildCrossLawEgoElements', () => {
+  it('builds 1-hop intra-law and cross-law inbound/outbound ego graph elements', () => {
+    const articles: ArticleSummary[] = [
+      {
+        law_id: '501M60000000030',
+        article_num: '1',
+        hierarchy_path: '施行規則 > 第一条',
+        title: '施行規則 第一条',
+        outbound_references: ['art_002_第二条'],
+        inbound_references: [],
+        external_references: ['322AC0000000049#art_032_第三十二条'],
+        defined_terms: [],
+      },
+      {
+        law_id: '501M60000000030',
+        article_num: '2',
+        hierarchy_path: '施行規則 > 第二条',
+        title: '施行規則 第二条',
+        outbound_references: [],
+        inbound_references: ['art_001_第一条'],
+        external_references: [],
+        defined_terms: [],
+      },
+    ];
+    const map = new Map([['322AC0000000049', '労働基準法']]);
+    const res = buildCrossLawEgoElements(
+      articles[0],
+      '501M60000000030',
+      '施行規則',
+      articles,
+      [
+        {
+          law_id: '502CO0000000010',
+          law_title: '関連政令',
+          article_num: '5',
+          title: '関連政令 第五条',
+          matched_ref: '501M60000000030#art_001_第一条',
+        },
+      ],
+      map,
+    );
+
+    expect(res.nodes.map((n) => n.data.kind)).toEqual(['focus', 'local', 'ext-out', 'ext-in']);
+    expect(res.edges).toHaveLength(3);
+    const extOutNode = res.nodes.find((n) => n.data.kind === 'ext-out');
+    expect(extOutNode?.data.label).toBe('労働基準法 第32条');
+    expect(extOutNode?.data.targetLawId).toBe('322AC0000000049');
+    expect(extOutNode?.data.targetArticleNum).toBe('32');
+  });
+});
+
+describe('buildMacroGraphElements', () => {
+  it('filters to focused law neighborhood when focusLawId is supplied', () => {
+    const macro = {
+      nodes: [
+        {
+          law_id: 'L1',
+          law_title: '基本法',
+          law_num: '令和元年法律第1号',
+          law_type: '法律',
+          article_count: 50,
+          in_weight: 10,
+          out_weight: 2,
+        },
+        {
+          law_id: 'L2',
+          law_title: '施行令',
+          law_num: '令和元年政令第1号',
+          law_type: '政令',
+          article_count: 20,
+          in_weight: 0,
+          out_weight: 10,
+        },
+        {
+          law_id: 'L3',
+          law_title: '別法',
+          law_num: '令和二年法律第2号',
+          law_type: '法律',
+          article_count: 30,
+          in_weight: 5,
+          out_weight: 0,
+        },
+      ],
+      edges: [{ source: 'L2', target: 'L1', weight: 10 }],
+    };
+
+    const focused = buildMacroGraphElements(macro, 'L1');
+    expect(focused.nodes.map((n) => n.data.id)).toEqual(['L1', 'L2']);
+    expect(focused.edges).toHaveLength(1);
+
+    const overview = buildMacroGraphElements(macro, null);
+    expect(overview.nodes).toHaveLength(3);
   });
 });
