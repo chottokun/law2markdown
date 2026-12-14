@@ -105,13 +105,17 @@ def get_article(
 
     target_num_str = str(article_num)
     formatted_num = f"{int(target_num_str):03d}" if target_num_str.isdigit() else target_num_str
+    exact_re = re.compile(
+        rf"^art_(?:{re.escape(formatted_num)}|{re.escape(target_num_str)})_(?!\d)"
+    )
 
     matched_file: Path | None = None
     for md_file in sorted(articles_dir.glob("*.md")):
         if md_file.name == "index.md":
             continue
-        if md_file.name.startswith(f"art_{formatted_num}_") or md_file.name.startswith(
-            f"art_{target_num_str}_"
+        if exact_re.match(md_file.name) or md_file.stem in (
+            f"art_{formatted_num}",
+            f"art_{target_num_str}",
         ):
             matched_file = md_file
             break

@@ -110,3 +110,40 @@ def test_mcp_protocol(tmp_path: Path):
     assert "result" in call_res
     text_content = call_res["result"]["content"][0]["text"]
     assert "次条の規定に従う" in text_content
+
+
+def test_get_article_branch_number_exact_match(tmp_path: Path):
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+<Law Era="Reiwa" Year="6" Num="40" LawType="Act" Lang="ja">
+  <LawNum>令和六年法律第四十号</LawNum>
+  <LawBody>
+    <LawTitle>枝番テスト法</LawTitle>
+    <MainProvision>
+      <Article Num="32_3">
+        <ArticleTitle>第三十二条の三</ArticleTitle>
+        <Paragraph Num="1">
+          <ParagraphNum/>
+          <ParagraphSentence><Sentence>三十二条の三の本文。</Sentence></ParagraphSentence>
+        </Paragraph>
+      </Article>
+      <Article Num="32_3_2">
+        <ArticleTitle>第三十二条の三の二</ArticleTitle>
+        <Paragraph Num="1">
+          <ParagraphNum/>
+          <ParagraphSentence><Sentence>三十二条の三の二の本文。</Sentence></ParagraphSentence>
+        </Paragraph>
+      </Article>
+    </MainProvision>
+  </LawBody>
+</Law>"""
+    convert_law_xml_content(xml, str(tmp_path), law_id="506AC0000000040")
+
+    res_parent = get_article(tmp_path, "枝番テスト法", "32_3")
+    assert res_parent["found"] is True
+    assert res_parent["article_id"] == "art_32_3_第三十二条の三"
+    assert "三十二条の三の本文" in res_parent["body"]
+
+    res_child = get_article(tmp_path, "枝番テスト法", "32_3_2")
+    assert res_child["found"] is True
+    assert res_child["article_id"] == "art_32_3_2_第三十二条の三の二"
+    assert "三十二条の三の二の本文" in res_child["body"]

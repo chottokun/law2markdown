@@ -80,17 +80,40 @@ class IntegrityReport:
         return target
 
 
+_YOMIKAE_DOUBLE_QUOTE_RE = re.compile(r"「「([^」]+)」とあるのは、?「「([^」]+)」")
+
+
+def _collect_table_texts(tables: list[Any]) -> list[str]:
+    """Flatten all cell texts from TableContent objects."""
+    parts: list[str] = []
+    for tbl in tables:
+        if tbl.title:
+            parts.append(tbl.title)
+        for row in tbl.rows:
+            for cell in row.cells:
+                if cell.text:
+                    parts.append(cell.text)
+    return parts
+
+
 def _article_target_text(art: ArticleContent, paragraph_num: int | None) -> str:
-    """Return text of the specified article or paragraph for yomikae verification."""
+    """Return text of the specified article or paragraph (including tables) for yomikae checks."""
     if paragraph_num is None:
-        return (art.caption or "") + _collect_article_text(art)
+        parts = [art.caption or "", _collect_article_text(art)]
+        for para in art.paragraphs:
+            parts.extend(_collect_table_texts(para.tables))
+            for it in para.items:
+                parts.extend(_collect_table_texts(it.tables))
+        return "".join(parts)
     if 1 <= paragraph_num <= len(art.paragraphs):
         para = art.paragraphs[paragraph_num - 1]
         parts = list(para.sentences)
+        parts.extend(_collect_table_texts(para.tables))
 
         def _collect_items(items: list[ItemContent]) -> None:
             for it in items:
                 parts.extend(it.sentences)
+                parts.extend(_collect_table_texts(it.tables))
                 if it.subitems:
                     _collect_items(it.subitems)
 
@@ -100,19 +123,33 @@ def _article_target_text(art: ArticleContent, paragraph_num: int | None) -> str:
 
 
 def _check_brackets(text: str) -> str | None:
-    """Check balanced full-width parentheses and Japanese quotation marks."""
-    pairs = [("（", "）"), ("「", "」")]
-    for opener, closer in pairs:
-        depth = 0
-        for ch in text:
-            if ch == opener:
-                depth += 1
-            elif ch == closer:
-                depth -= 1
-                if depth < 0:
-                    return f"{opener}{closer} の閉じ括弧が過多"
-        if depth != 0:
-            return f"{opener}{closer} の開閉が不一致（未閉じ {depth}）"
+    """Check balanced full-width parentheses (outside quotes) and Japanese quotation marks."""
+    # 1. Check 「」 balance after normalizing yomikae double-open fragments
+    normalized_quotes = _YOMIKAE_DOUBLE_QUOTE_RE.sub(r"「\1」とあるのは「\2」", text)
+    q_depth = 0
+    for ch in normalized_quotes:
+        if ch == "「":
+            q_depth += 1
+        elif ch == "」":
+            q_depth -= 1
+            if q_depth < 0:
+                return "「」 の閉じ括弧が過多"
+    if q_depth != 0:
+        return f"「」 の開閉が不一致（未閉じ {q_depth}）"
+
+    # 2. Check （） balance outside quoted replacement literals (e.g. 「取締役（」 is valid)
+    masked = mask_quoted_segments(normalized_quotes)
+    p_depth = 0
+    for ch in masked:
+        if ch == "（":
+            p_depth += 1
+        elif ch == "）":
+            p_depth -= 1
+            if p_depth < 0:
+                return "（） の閉じ括弧が過多"
+    if p_depth != 0:
+        return f"（） の開閉が不一致（未閉じ {p_depth}）"
+
     return None
 
 
@@ -352,17 +389,18 @@ def check_law_integrity(
                     )
                     continue
                 if target_art.is_deleted:
-                    issues.append(
-                        IntegrityIssue(
-                            category="deleted_ref_target",
-                            severity="warning",
-                            law_id=meta.law_id,
-                            law_title=meta.title,
-                            location=loc,
-                            message=f"削除済み条文 '{target_art.title}' を参照しています。",
-                            evidence=ref.raw_text,
+                    if ref.ref_kind != "range":
+                        issues.append(
+                            IntegrityIssue(
+                                category="deleted_ref_target",
+                                severity="warning",
+                                law_id=meta.law_id,
+                                law_title=meta.title,
+                                location=loc,
+                                message=f"削除済み条文 '{target_art.title}' を参照しています。",
+                                evidence=ref.raw_text,
+                            )
                         )
-                    )
                     continue
                 if ref.paragraph_num is not None and (
                     ref.paragraph_num < 1 or ref.paragraph_num > len(target_art.paragraphs)

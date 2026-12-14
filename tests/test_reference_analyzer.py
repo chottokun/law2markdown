@@ -230,3 +230,61 @@ def test_bracket_depth_context_inheritance():
     assert ("art_003_第三条", 1) in anchors
     assert ("art_001_第一条", 2) in anchors
     assert ("art_003_第三条", 2) in anchors
+
+
+def test_real_law_regression_cases():
+    from law2markdown.analyzer.reference import mask_quoted_segments
+    from law2markdown.models import ParagraphContent
+
+    art1 = ArticleContent(
+        article_id="art_001_第一条",
+        num="1",
+        title="第一条",
+        paragraphs=[ParagraphContent(xml_num="1", sentences=["第一項。"])],
+    )
+    art2 = ArticleContent(
+        article_id="art_002_第二条",
+        num="2",
+        title="第二条",
+        paragraphs=[
+            ParagraphContent(xml_num="1", sentences=["第一項。"]),
+            ParagraphContent(xml_num="2", sentences=["第二項。"]),
+            ParagraphContent(xml_num="3", sentences=["第三項。"]),
+        ],
+    )
+    art3 = ArticleContent(
+        article_id="art_003_第三条",
+        num="3",
+        title="第三条",
+        paragraphs=[
+            ParagraphContent(
+                xml_num="1",
+                sentences=["第一条から第二条まで、次項の規定を適用する。"],
+            ),
+            ParagraphContent(
+                xml_num="2",
+                sentences=[
+                    "第一条（第二号に係る部分に限る。）の規定にかかわらず、"
+                    "前条第二項の規定は、前項の代理人について準用し、同条第三項を適用する。"
+                ],
+            ),
+        ],
+    )
+
+    build_reference_graph([art1, art2, art3])
+
+    refs = {(r.article_id, r.paragraph_num, r.item_num) for r in art3.structured_references}
+    # 次項 must anchor to art3 paragraph 2, not art2
+    assert ("art_003_第三条", 2, "") in refs
+    assert ("art_002_第二条", 2, "") in refs
+    # 同条第三項 must inherit art2 (from 前条), not art3 (from intervening 前項)
+    assert ("art_002_第二条", 3, "") in refs
+    # Bracketed item ref on art1 must NOT inherit art3's current paragraph (2)
+    assert ("art_001_第一条", 2, "2") not in refs
+    assert ("art_001_第一条", None, "2") in refs
+
+    # Intentional double opening quote in yomikae must not mask trailing text
+    masked = mask_quoted_segments(
+        "第一条中「「取締役会」とあるのは「「清算人会」と、同条第二項中「A」とあるのは「B」"
+    )
+    assert "同条第二項中" in masked

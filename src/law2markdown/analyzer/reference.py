@@ -152,15 +152,23 @@ def parse_num_tuple(num_str: str) -> tuple[int, ...] | None:
         return None
 
 
+_DOUBLE_OPEN_YOMIKAE_RE = re.compile(r"「「([^」]+)」とあるのは、?「「([^」]+)」")
+
+
 def mask_quoted_segments(text: str) -> str:
     """Mask text inside Japanese quotation marks 「...」 while preserving string length.
 
-    Nested quotation marks are handled via a depth counter. The outermost 「 and 」
-    are preserved while all inner characters are replaced with '＿'.
+    Nested quotation marks are handled via a depth counter. Intentional double-opening
+    quotes in statutory yomikae clauses (e.g. 「「X」とあるのは「「Y」) are neutralized
+    in equal length so subsequent text is not accidentally masked.
     """
+    normalized = _DOUBLE_OPEN_YOMIKAE_RE.sub(
+        lambda m: m.group(0).replace("「「", "「＿"),
+        text,
+    )
     out: list[str] = []
     depth = 0
-    for ch in text:
+    for ch in normalized:
         if ch == "「":
             depth += 1
             out.append("「" if depth == 1 else "＿")
@@ -338,7 +346,7 @@ def _resolve_item_anchor(
     return f"p{para_num}"
 
 
-def _extract_unit_references(
+def extract_unit_references_with_spans(
     text: str,
     articles: list[ArticleContent],
     art_by_num: dict[str, ArticleContent],
@@ -346,18 +354,25 @@ def _extract_unit_references(
     para_idx: int | None,
     item_idx: int | None,
     external_resolver: Any | None = None,
-) -> list[ReferenceTarget]:
-    """Extract and resolve structured references within a single paragraph or item unit."""
+) -> list[tuple[int, int, int, ReferenceTarget]]:
+    """Extract and resolve references with (start, end, bracket_depth, ReferenceTarget)."""
     if not text:
         return []
 
     masked = mask_quoted_segments(text)
     depths = _compute_bracket_depths(masked)
     curr_art = articles[art_idx]
-    results: list[ReferenceTarget] = []
+    results: list[tuple[int, int, int, ReferenceTarget]] = []
 
     last_by_depth: dict[int, _ResolvedSlot] = {}
+    last_art_by_depth: dict[int, _ResolvedSlot] = {}
+    last_para_by_depth: dict[int, _ResolvedSlot] = {}
+    last_item_by_depth: dict[int, _ResolvedSlot] = {}
     last_any: _ResolvedSlot | None = None
+    last_art_any: _ResolvedSlot | None = None
+    last_para_any: _ResolvedSlot | None = None
+    last_item_any: _ResolvedSlot | None = None
+    last_foreign_any: _ResolvedSlot | None = None
 
     for m in _COMPOUND_REF_RE.finditer(masked):
         if m.start() == m.end():
@@ -370,8 +385,9 @@ def _extract_unit_references(
 
         start_pos = m.start()
         dep = depths[start_pos]
-        for k in [k for k in last_by_depth if k > dep]:
-            del last_by_depth[k]
+        for store in (last_by_depth, last_art_by_depth, last_para_by_depth, last_item_by_depth):
+            for k in [k for k in store if k > dep]:
+                del store[k]
 
         gd = m.groupdict()
         art_main = gd.get("art_main")
@@ -392,7 +408,7 @@ def _extract_unit_references(
         # Allow external resolver hook (used in Phase 2 corpus index integration)
         resolved_ext_law_id = ""
         if external_resolver is not None:
-            ext_kind, ext_law_id = external_resolver(prefix, last_any)
+            ext_kind, ext_law_id = external_resolver(prefix, last_foreign_any or last_any)
             if ext_kind == "local":
                 prefix_kind = "local"
             elif ext_kind == "skip":
@@ -414,36 +430,35 @@ def _extract_unit_references(
             if is_connected and "から" in gap_from_prev and masked[m.end() : m.end() + 2] == "まで":
                 is_range_from_prev = True
 
+        # Current-article relative paragraph/item markers (前項/次項/前〇項) always anchor
+        # to the current article unless an explicit article prefix was given.
+        is_local_rel_para = bool(
+            not art_main and not art_rel and (para_rel in ("前項", "次項") or para_prev_n)
+        )
+        is_local_rel_item = bool(
+            not art_main
+            and not art_rel
+            and not para_str
+            and not para_rel
+            and (item_rel in ("前号", "次号") or item_prev_n)
+        )
+
         # Determine if this token targets a foreign law
         is_foreign = False
         target_law_id = ""
         if prefix_kind in ("foreign", "same_foreign"):
             is_foreign = True
             target_law_id = resolved_ext_law_id
-            if (
-                prefix_kind == "same_foreign"
-                and not target_law_id
-                and last_any
-                and last_any.is_foreign
-            ):
-                target_law_id = last_any.law_id
-        elif prefix_kind == "none":
+            if prefix_kind == "same_foreign" and not target_law_id and last_foreign_any is not None:
+                target_law_id = last_foreign_any.law_id
+        elif prefix_kind == "none" and not is_local_rel_para and not is_local_rel_item:
             if is_connected and prev_same_depth is not None and prev_same_depth.is_foreign:
                 is_foreign = True
                 target_law_id = prev_same_depth.law_id
-            elif (
-                (
-                    art_rel == "同条"
-                    or (not art_main and not art_rel and (para_rel == "同項" or item_rel == "同号"))
-                )
-                and last_any is not None
-                and last_any.is_foreign
-            ):
-                is_foreign = True
-                target_law_id = last_any.law_id
 
         # Resolve target article(s)
         target_art_nums: list[str] = []
+        inherited_slot: _ResolvedSlot | None = None
         ref_kind = "article"
 
         if art_main:
@@ -457,11 +472,7 @@ def _extract_unit_references(
                 if not is_foreign and art_idx + 1 < len(articles):
                     target_art_nums = [articles[art_idx + 1].num]
             elif art_rel == "同条":
-                src = (
-                    prev_same_depth
-                    if (prev_same_depth and prev_same_depth.article_num)
-                    else last_any
-                )
+                src = last_art_by_depth.get(dep) or last_art_any
                 if src and src.article_num:
                     target_art_nums = [src.article_num]
                     is_foreign = src.is_foreign
@@ -471,17 +482,32 @@ def _extract_unit_references(
                 for offset in range(1, count + 1):
                     if art_idx - offset >= 0:
                         target_art_nums.append(articles[art_idx - offset].num)
+        elif is_local_rel_para or is_local_rel_item:
+            target_art_nums = [curr_art.num]
+            is_foreign = False
+            target_law_id = ""
+        elif para_rel == "同項":
+            src = last_para_by_depth.get(dep) or last_para_any
+            if src and src.article_num:
+                inherited_slot = src
+                target_art_nums = [src.article_num]
+                is_foreign = src.is_foreign
+                target_law_id = src.law_id
+            else:
+                target_art_nums = [curr_art.num]
+        elif item_rel == "同号" and not para_str and not para_rel:
+            src = last_item_by_depth.get(dep) or last_item_any
+            if src and src.article_num:
+                inherited_slot = src
+                target_art_nums = [src.article_num]
+                is_foreign = src.is_foreign
+                target_law_id = src.law_id
+            else:
+                target_art_nums = [curr_art.num]
         else:
-            # No article specified; inherit from connected context or use current article
-            inherited_slot: _ResolvedSlot | None = None
+            # No article specified; inherit from connected context or enclosing bracket
             if is_connected and prev_same_depth is not None and prev_same_depth.article_num:
                 inherited_slot = prev_same_depth
-            elif para_rel == "同項" or item_rel == "同号":
-                inherited_slot = (
-                    prev_same_depth
-                    if (prev_same_depth and prev_same_depth.article_num)
-                    else last_any
-                )
             elif dep > 0 and (dep - 1) in last_by_depth:
                 outer = last_by_depth[dep - 1]
                 outer_gap = masked[outer.end : start_pos]
@@ -508,21 +534,21 @@ def _extract_unit_references(
                 if para_idx is not None and para_idx < len(curr_art.paragraphs):
                     target_para_nums = [para_idx + 1]
             elif para_rel == "同項":
-                src = (
-                    prev_same_depth
-                    if (prev_same_depth and prev_same_depth.paragraph_num is not None)
-                    else last_any
-                )
+                src = last_para_by_depth.get(dep) or last_para_any
                 if src and src.paragraph_num is not None:
                     target_para_nums = [src.paragraph_num]
             elif para_prev_n and para_idx is not None:
                 count = kanji_to_int(para_prev_n)
                 target_para_nums = [para_idx - o for o in range(1, count + 1) if para_idx - o >= 1]
         elif (item_main or item_rel) and not art_main and not art_rel:
-            # Item-only reference inherits paragraph from context or current paragraph
-            if is_connected and prev_same_depth and prev_same_depth.paragraph_num is not None:
+            # Only fill current paragraph index when targeting the current article itself
+            if inherited_slot is not None and (
+                inherited_slot.is_foreign or inherited_slot.article_num != curr_art.num
+            ):
+                target_para_nums = [inherited_slot.paragraph_num]
+            elif is_connected and prev_same_depth and prev_same_depth.paragraph_num is not None:
                 target_para_nums = [prev_same_depth.paragraph_num]
-            elif para_idx is not None:
+            elif not is_foreign and target_art_nums == [curr_art.num] and para_idx is not None:
                 target_para_nums = [para_idx]
 
         # Resolve target item(s)
@@ -543,9 +569,7 @@ def _extract_unit_references(
                 ):
                     target_item_nums = [str(item_idx + 1)]
             elif item_rel == "同号":
-                src = (
-                    prev_same_depth if (prev_same_depth and prev_same_depth.item_num) else last_any
-                )
+                src = last_item_by_depth.get(dep) or last_item_any
                 if src and src.item_num:
                     target_item_nums = [src.item_num]
             elif item_prev_n and item_idx is not None:
@@ -593,15 +617,20 @@ def _extract_unit_references(
                     for p_num in target_para_nums:
                         for i_num in target_item_nums:
                             results.append(
-                                ReferenceTarget(
-                                    law_id=target_law_id,
-                                    article_id="",
-                                    article_num=a_num,
-                                    paragraph_num=p_num,
-                                    item_num=i_num,
-                                    anchor_id=f"p{p_num}" if p_num is not None else "",
-                                    ref_kind="external",
-                                    raw_text=raw_token,
+                                (
+                                    m.start(),
+                                    m.end(),
+                                    dep,
+                                    ReferenceTarget(
+                                        law_id=target_law_id,
+                                        article_id="",
+                                        article_num=a_num,
+                                        paragraph_num=p_num,
+                                        item_num=i_num,
+                                        anchor_id=f"p{p_num}" if p_num is not None else "",
+                                        ref_kind="external",
+                                        raw_text=raw_token,
+                                    ),
                                 )
                             )
         else:
@@ -614,15 +643,20 @@ def _extract_unit_references(
                     for i_num in target_item_nums:
                         anchor = _resolve_item_anchor(target_art, p_num, i_num)
                         results.append(
-                            ReferenceTarget(
-                                law_id="",
-                                article_id=t_art_id,
-                                article_num=a_num,
-                                paragraph_num=p_num,
-                                item_num=i_num,
-                                anchor_id=anchor,
-                                ref_kind=ref_kind,
-                                raw_text=raw_token,
+                            (
+                                m.start(),
+                                m.end(),
+                                dep,
+                                ReferenceTarget(
+                                    law_id="",
+                                    article_id=t_art_id,
+                                    article_num=a_num,
+                                    paragraph_num=p_num,
+                                    item_num=i_num,
+                                    anchor_id=anchor,
+                                    ref_kind=ref_kind,
+                                    raw_text=raw_token,
+                                ),
                             )
                         )
 
@@ -637,8 +671,43 @@ def _extract_unit_references(
         )
         last_by_depth[dep] = slot
         last_any = slot
+        if is_foreign and target_law_id:
+            last_foreign_any = slot
+        if art_main or art_rel:
+            last_art_by_depth[dep] = slot
+            last_art_any = slot
+        if primary_para_num is not None:
+            last_para_by_depth[dep] = slot
+            last_para_any = slot
+        if primary_item_num:
+            last_item_by_depth[dep] = slot
+            last_item_any = slot
 
     return results
+
+
+def _extract_unit_references(
+    text: str,
+    articles: list[ArticleContent],
+    art_by_num: dict[str, ArticleContent],
+    art_idx: int,
+    para_idx: int | None,
+    item_idx: int | None,
+    external_resolver: Any | None = None,
+) -> list[ReferenceTarget]:
+    """Extract and resolve structured references within a single paragraph or item unit."""
+    return [
+        ref
+        for _, _, _, ref in extract_unit_references_with_spans(
+            text,
+            articles,
+            art_by_num,
+            art_idx=art_idx,
+            para_idx=para_idx,
+            item_idx=item_idx,
+            external_resolver=external_resolver,
+        )
+    ]
 
 
 def build_reference_graph(

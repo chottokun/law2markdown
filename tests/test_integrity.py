@@ -172,3 +172,51 @@ def test_cli_audit_command_and_json_output(tmp_path: Path, monkeypatch):
     data = json.loads(json_out.read_text(encoding="utf-8"))
     assert data["laws_checked"] == 1
     assert len(data["issues"]) >= 5
+
+
+def test_no_false_positives_for_yomikae_brackets_tables_and_range_deletions():
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+<Law Era="Reiwa" Year="6" Num="50" LawType="Act" Lang="ja">
+  <LawNum>令和六年法律第五十号</LawNum>
+  <LawBody>
+    <LawTitle>正常特殊表現テスト法</LawTitle>
+    <MainProvision>
+      <Article Num="1">
+        <ArticleTitle>第一条</ArticleTitle>
+        <Paragraph Num="1">
+          <ParagraphNum/>
+          <ParagraphSentence>
+            <Sentence>取締役（社外取締役を除く。）は、「取締役会」に報告する。</Sentence>
+          </ParagraphSentence>
+          <TableStruct>
+            <Table>
+              <TableRow>
+                <TableColumn><Sentence>六年以上の項</Sentence></TableColumn>
+                <TableColumn><Sentence>十労働日</Sentence></TableColumn>
+              </TableRow>
+            </Table>
+          </TableStruct>
+        </Paragraph>
+      </Article>
+      <Article Num="2">
+        <ArticleTitle>第二条</ArticleTitle>
+        <Paragraph Num="1">
+          <ParagraphNum/>
+          <ParagraphSentence><Sentence>削除</Sentence></ParagraphSentence>
+        </Paragraph>
+      </Article>
+      <Article Num="3">
+        <ArticleTitle>第三条</ArticleTitle>
+        <Paragraph Num="1">
+          <ParagraphNum/>
+          <ParagraphSentence>
+            <Sentence>第一条から第三条までの適用について、第一条第一項中「取締役（」とあるのは「清算人（」と、「「取締役会」とあるのは「「清算人会」と、「十労働日」とあるのは「八労働日」と読み替える。</Sentence>
+          </ParagraphSentence>
+        </Paragraph>
+      </Article>
+    </MainProvision>
+  </LawBody>
+</Law>"""
+    parsed = parse_law_xml(xml, law_id="506AC0000000050")
+    issues = check_law_integrity(parsed)
+    assert issues == []

@@ -5,7 +5,12 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from law2markdown.analyzer.reference import _extract_unit_references
+from law2markdown.analyzer.reference import (
+    _extract_unit_references,
+    _is_connector_gap,
+    extract_unit_references_with_spans,
+    mask_quoted_segments,
+)
 from law2markdown.models import (
     ArticleContent,
     LawMetadata,
@@ -20,13 +25,20 @@ _TOARUNOWA_RE = re.compile(r"^\s*とあるのは、?\s*")
 
 
 def _read_balanced_quote(text: str, start: int) -> tuple[str, int] | None:
-    """Read a balanced 「...」 span starting at index `start`.
+    """Read a 「...」 span starting at `start`, supporting intentional nested 「 inside yomikae.
 
-    Returns:
-        (inner_text, end_index_after_closing_quote) or None if not starting with 「 or unbalanced.
+    First tries balanced nesting; if an intentional unmatched opening 「 appears inside
+    a statutory replacement literal (e.g. 「「取締役会」とあるのは「「清算人会」),
+    falls back to the nearest closing 」.
     """
     if start >= len(text) or text[start] != "「":
         return None
+    # Special case: double opening 「「 without matching nested close before 」
+    if start + 1 < len(text) and text[start + 1] == "「":
+        close_idx = text.find("」", start + 2)
+        if close_idx > start and (close_idx + 1 >= len(text) or text[close_idx + 1] != "」"):
+            return text[start + 1 : close_idx], close_idx + 1
+
     depth = 0
     for idx in range(start, len(text)):
         ch = text[idx]
@@ -73,6 +85,44 @@ def _expand_table_grid(table: TableContent) -> list[list[str]]:
             grid.append(row_vals)
 
     return grid
+
+
+def _select_inline_targets(
+    prefix_text: str,
+    span_refs: list[tuple[int, int, int, ReferenceTarget]],
+) -> list[ReferenceTarget]:
+    """Select the trailing chain of top-level (depth 0) connected targets before 「中」."""
+    top_refs = [item for item in span_refs if item[2] == 0]
+    if not top_refs:
+        return [span_refs[-1][3]] if span_refs else []
+
+    masked_prefix = mask_quoted_segments(prefix_text)
+    selected_spans: list[tuple[int, int, int, ReferenceTarget]] = [top_refs[-1]]
+    idx = len(top_refs) - 2
+    while idx >= 0:
+        prev_start, prev_end, _, _ = top_refs[idx]
+        curr_start = selected_spans[0][0]
+        if prev_start == curr_start:
+            # Same token produced multiple targets (e.g. range expansion)
+            selected_spans.insert(0, top_refs[idx])
+            idx -= 1
+            continue
+        gap = masked_prefix[prev_end:curr_start]
+        if _is_connector_gap(gap):
+            selected_spans.insert(0, top_refs[idx])
+            idx -= 1
+        else:
+            break
+
+    # Deduplicate by (law_id, article_num, paragraph_num) preserving order
+    out: list[ReferenceTarget] = []
+    seen: set[tuple[str, str, int | None]] = set()
+    for _, _, _, ref in selected_spans:
+        key = (ref.law_id, ref.article_num, ref.paragraph_num)
+        if key not in seen:
+            seen.add(key)
+            out.append(ref)
+    return out
 
 
 def _extract_inline_rules_from_text(
@@ -135,9 +185,9 @@ def _extract_inline_rules_from_text(
             a2_text, scan_pos = a2
             pairs.append((b2_text, a2_text))
 
-        # Resolve target provision from the text immediately preceding 「中」
+        # Resolve top-level target provision(s) from text immediately preceding 「中」
         prefix_text = text[:mid_idx]
-        refs = _extract_unit_references(
+        span_refs = extract_unit_references_with_spans(
             prefix_text,
             articles,
             art_by_num,
@@ -146,8 +196,8 @@ def _extract_inline_rules_from_text(
             item_idx=None,
             external_resolver=external_resolver,
         )
-        if refs:
-            target = refs[-1]
+        targets = _select_inline_targets(prefix_text, span_refs)
+        for target in targets:
             for b_txt, a_txt in pairs:
                 if b_txt:
                     rules.append(
