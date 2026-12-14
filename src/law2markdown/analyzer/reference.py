@@ -57,8 +57,12 @@ _SKIP_PREFIX_RE = re.compile(
 )
 _SAME_FOREIGN_RE = re.compile(r"(?:同法|同令|同政令|同省令|同府令|同規則|同勅令)$")
 _FOREIGN_LAW_NUM_RE = re.compile(
-    r"（(?:明治|大正|昭和|平成|令和)(?:[〇零一二三四五六七八九十百千]+|元)年[^（）「」、。]{1,40}第[〇零一二三四五六七八九十百千]+号）$"
+    r"（(?:明治|大正|昭和|平成|令和)(?:[〇零一二三四五六七八九十百千]+|元)年"
+    r"[^（）「」、。]{1,40}第[〇零一二三四五六七八九十百千]+号"
+    r"(?:。[^（）]{0,40}以下[^（）]{0,30}「[^「」]+」という。?)?）$"
 )
+_ALIAS_PAREN_TAIL_RE = re.compile(r"（[^（）]{0,40}以下[^（）]{0,30}「[^「」]+」という。?）$")
+_BARE_PARENT_LAW_RE = re.compile(r"(?:^|[^一-龥々ァ-ヶー本])(?:法|令)$")
 _FOREIGN_LAW_NAME_RE = re.compile(
     r"([一-龥ァ-ヶー]{1,40}(?:法律|政令|省令|府令|勅令|規則|規程|条約|協定|法|令))$"
 )
@@ -153,6 +157,9 @@ def parse_num_tuple(num_str: str) -> tuple[int, ...] | None:
 
 
 _DOUBLE_OPEN_YOMIKAE_RE = re.compile(r"「「([^」]+)」とあるのは、?「「([^」]+)」")
+_QUOTE_CHAR_RE = re.compile(r"[「」]")
+_BRACKET_CHAR_RE = re.compile(r"[（）]")
+_TABLE_REF_RE = re.compile(rf"別表第?({_NUM_CHARS})")
 
 
 def mask_quoted_segments(text: str) -> str:
@@ -162,25 +169,62 @@ def mask_quoted_segments(text: str) -> str:
     quotes in statutory yomikae clauses (e.g. 「「X」とあるのは「「Y」) are neutralized
     in equal length so subsequent text is not accidentally masked.
     """
-    normalized = _DOUBLE_OPEN_YOMIKAE_RE.sub(
-        lambda m: m.group(0).replace("「「", "「＿"),
-        text,
+    if "「" not in text:
+        return text
+
+    normalized = (
+        _DOUBLE_OPEN_YOMIKAE_RE.sub(
+            lambda m: m.group(0).replace("「「", "「＿"),
+            text,
+        )
+        if "「「" in text
+        else text
     )
     out: list[str] = []
     depth = 0
-    for ch in normalized:
-        if ch == "「":
+    last_idx = 0
+    for m in _QUOTE_CHAR_RE.finditer(normalized):
+        idx = m.start()
+        if idx > last_idx:
+            out.append("＿" * (idx - last_idx) if depth > 0 else normalized[last_idx:idx])
+        if m.group(0) == "「":
             depth += 1
             out.append("「" if depth == 1 else "＿")
-        elif ch == "」":
+        else:
             if depth > 0:
                 depth -= 1
                 out.append("」" if depth == 0 else "＿")
             else:
-                out.append(ch)
-        else:
-            out.append("＿" if depth > 0 else ch)
+                out.append("」")
+        last_idx = idx + 1
+    if last_idx < len(normalized):
+        out.append("＿" * (len(normalized) - last_idx) if depth > 0 else normalized[last_idx:])
     return "".join(out)
+
+
+def _compute_depths_at(text: str, positions: list[int]) -> list[int]:
+    """Compute full-width parenthesis depth at strictly increasing target indices."""
+    if "（" not in text:
+        return [0] * len(positions)
+    out: list[int] = []
+    depth = 0
+    pos_idx = 0
+    n_pos = len(positions)
+    for m in _BRACKET_CHAR_RE.finditer(text):
+        b_pos = m.start()
+        while pos_idx < n_pos and positions[pos_idx] < b_pos:
+            out.append(depth)
+            pos_idx += 1
+        if pos_idx >= n_pos:
+            break
+        if m.group(0) == "（":
+            depth += 1
+        else:
+            depth = max(0, depth - 1)
+    while pos_idx < n_pos:
+        out.append(depth)
+        pos_idx += 1
+    return out
 
 
 def _compute_bracket_depths(text: str) -> list[int]:
@@ -232,6 +276,16 @@ def _classify_prefix(prefix: str) -> tuple[str, str]:
     if _FOREIGN_LAW_NUM_RE.search(stripped):
         return "foreign", ""
 
+    if _ALIAS_PAREN_TAIL_RE.search(stripped):
+        before_alias = _ALIAS_PAREN_TAIL_RE.sub("", stripped).rstrip()
+        m_alias_name = _FOREIGN_LAW_NAME_RE.search(before_alias)
+        if m_alias_name:
+            cand = m_alias_name.group(1)
+            if cand not in _NON_LAW_NOUNS and not cand.endswith(
+                ("方法", "違法", "適法", "合法", "手法", "立法", "司法", "法令", "命令", "指令")
+            ):
+                return "foreign", cand
+
     m_name = _FOREIGN_LAW_NAME_RE.search(stripped)
     if m_name:
         cand = m_name.group(1)
@@ -239,6 +293,9 @@ def _classify_prefix(prefix: str) -> tuple[str, str]:
             ("方法", "違法", "適法", "合法", "手法", "立法", "司法", "法令", "命令", "指令")
         ):
             return "foreign", cand
+
+    if _BARE_PARENT_LAW_RE.search(stripped):
+        return "foreign", stripped[-1]
 
     return "none", ""
 
@@ -356,11 +413,17 @@ def extract_unit_references_with_spans(
     external_resolver: Any | None = None,
 ) -> list[tuple[int, int, int, ReferenceTarget]]:
     """Extract and resolve references with (start, end, bracket_depth, ReferenceTarget)."""
-    if not text:
+    if not text or (
+        "第" not in text and "前" not in text and "次" not in text and "同" not in text
+    ):
         return []
 
     masked = mask_quoted_segments(text)
-    depths = _compute_bracket_depths(masked)
+    matches = [m for m in _COMPOUND_REF_RE.finditer(masked) if m.start() != m.end()]
+    if not matches:
+        return []
+
+    match_depths = _compute_depths_at(masked, [m.start() for m in matches])
     curr_art = articles[art_idx]
     results: list[tuple[int, int, int, ReferenceTarget]] = []
 
@@ -374,17 +437,13 @@ def extract_unit_references_with_spans(
     last_item_any: _ResolvedSlot | None = None
     last_foreign_any: _ResolvedSlot | None = None
 
-    for m in _COMPOUND_REF_RE.finditer(masked):
-        if m.start() == m.end():
-            continue
-
+    for m, dep in zip(matches, match_depths, strict=True):
         # Ignore matches immediately followed by 様式/書式
         tail_preview = masked[m.end() : m.end() + 2]
         if tail_preview in ("様式", "書式"):
             continue
 
         start_pos = m.start()
-        dep = depths[start_pos]
         for store in (last_by_depth, last_art_by_depth, last_para_by_depth, last_item_by_depth):
             for k in [k for k in store if k > dep]:
                 del store[k]
@@ -402,10 +461,8 @@ def extract_unit_references_with_spans(
         item_rel = gd.get("item_rel")
         item_prev_n = gd.get("item_prev_n")
 
-        prefix = masked[:start_pos]
-        prefix_kind, _ = _classify_prefix(prefix)
-
-        # Allow external resolver hook (used in Phase 2 corpus index integration)
+        prefix = masked[max(0, start_pos - 240) : start_pos]
+        prefix_kind = "none"
         resolved_ext_law_id = ""
         if external_resolver is not None:
             ext_kind, ext_law_id = external_resolver(prefix, last_foreign_any or last_any)
@@ -416,6 +473,8 @@ def extract_unit_references_with_spans(
             elif ext_kind == "external":
                 prefix_kind = "foreign"
                 resolved_ext_law_id = ext_law_id
+        if prefix_kind == "none":
+            prefix_kind, _ = _classify_prefix(prefix)
 
         if prefix_kind == "skip":
             continue
@@ -812,21 +871,23 @@ def build_reference_graph(
                 else:
                     ext_refs.add(ref.law_id)
 
-        # Resolve table citations from masked full article text
-        full_text = _collect_article_text(art)
-        extracted = extract_references_from_text(full_text)
-        for tbl in extracted["tables"]:
-            for t_title, t_app in table_by_title.items():
-                if tbl in t_title or t_title in tbl:
-                    out_refs.add(t_app.appdx_id)
-                    structured.append(
-                        ReferenceTarget(
-                            law_id="",
-                            article_id=t_app.appdx_id,
-                            ref_kind="table",
-                            raw_text=tbl,
-                        )
-                    )
+        # Resolve table citations only when tables exist and 別表 appears
+        if table_by_title:
+            full_text = _collect_article_text(art)
+            if "別表" in full_text:
+                for m_tbl in _TABLE_REF_RE.findall(mask_quoted_segments(full_text)):
+                    tbl = f"別表第{m_tbl}"
+                    for t_title, t_app in table_by_title.items():
+                        if tbl in t_title or t_title in tbl:
+                            out_refs.add(t_app.appdx_id)
+                            structured.append(
+                                ReferenceTarget(
+                                    law_id="",
+                                    article_id=t_app.appdx_id,
+                                    ref_kind="table",
+                                    raw_text=tbl,
+                                )
+                            )
 
         art.structured_references = structured
         art.outbound_references = sorted(out_refs)

@@ -288,3 +288,36 @@ def test_real_law_regression_cases():
         "第一条中「「取締役会」とあるのは「「清算人会」と、同条第二項中「A」とあるのは「B」"
     )
     assert "同条第二項中" in masked
+
+
+def test_foreign_alias_and_bare_parent_law_filtering():
+    from law2markdown.models import ParagraphContent
+
+    art1 = ArticleContent(
+        article_id="art_001_第一条",
+        num="1",
+        title="第一条",
+        paragraphs=[
+            ParagraphContent(
+                xml_num="1",
+                sentences=[
+                    "労働基準法（以下「法」という。）第三十二条、法第六条第三号及び令第二条第一項の規定並びに本法第六条を適用する。"
+                ],
+            )
+        ],
+    )
+    art6 = ArticleContent(
+        article_id="art_006_第六条",
+        num="6",
+        title="第六条",
+        paragraphs=[ParagraphContent(xml_num="1", sentences=["本文。"])],
+    )
+
+    build_reference_graph([art1, art6])
+
+    # Standalone 法/令 and 労働基準法（以下「法」という。） must be treated as foreign, not local
+    # 本法第六条 remains local
+    assert art1.outbound_references == ["art_006_第六条"]
+    local_nums = {r.article_num for r in art1.structured_references if not r.law_id}
+    assert local_nums == {"6"}
+    assert len([r for r in art1.structured_references if not r.law_id]) == 1

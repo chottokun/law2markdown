@@ -309,12 +309,52 @@ def _extract_table_rules(
     return rules
 
 
+def _has_yomikae_marker(text: str) -> bool:
+    return "とあるのは" in text or "読み替" in text or "読替" in text
+
+
+def _item_has_yomikae_marker(item: Any) -> bool:
+    for s in item.sentences:
+        if _has_yomikae_marker(s):
+            return True
+    for tbl in item.tables:
+        if _has_yomikae_marker(tbl.title):
+            return True
+        for row in tbl.rows:
+            for cell in row.cells:
+                if _has_yomikae_marker(cell.text):
+                    return True
+    return any(_item_has_yomikae_marker(sub) for sub in item.subitems)
+
+
+def _articles_have_yomikae_marker(articles: list[ArticleContent]) -> bool:
+    for art in articles:
+        for para in art.paragraphs:
+            for s in para.sentences:
+                if _has_yomikae_marker(s):
+                    return True
+            for tbl in para.tables:
+                if _has_yomikae_marker(tbl.title):
+                    return True
+                for row in tbl.rows:
+                    for cell in row.cells:
+                        if _has_yomikae_marker(cell.text):
+                            return True
+            for item in para.items:
+                if _item_has_yomikae_marker(item):
+                    return True
+    return False
+
+
 def extract_yomikae_rules(
     articles: list[ArticleContent],
     law_meta: LawMetadata | None = None,
     corpus_index: Any | None = None,
 ) -> list[YomikaeRule]:
     """Extract all inline and table-form yomikae rules across articles."""
+    if not _articles_have_yomikae_marker(articles):
+        return []
+
     art_by_num: dict[str, ArticleContent] = {a.num: a for a in articles if a.num}
 
     abbr_map_obj: Any | None = None

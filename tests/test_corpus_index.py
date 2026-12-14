@@ -214,3 +214,61 @@ def test_multi_version_same_base_law_id_resolution(tmp_path: Path):
     )
     assert "external_references:" not in ver2_art2
     assert "./art_001_第一条.md" in ver2_art2
+
+
+def test_alias_parenthetical_external_resolution():
+    from law2markdown.analyzer.corpus_index import LawSummary
+    from law2markdown.analyzer.reference import build_reference_graph
+    from law2markdown.models import ArticleContent, LawMetadata, ParagraphContent
+
+    idx = LawCorpusIndex()
+    idx.register(
+        LawSummary(
+            law_id="322AC0000000049",
+            law_num="昭和二十二年法律第四十九号",
+            title="労働基準法",
+            article_ids={"32": "art_032_第三十二条"},
+            article_titles={"art_032_第三十二条": "第三十二条"},
+            article_order=["32"],
+            paragraph_counts={"32": 1},
+        )
+    )
+    curr_meta = LawMetadata(law_id="501M60000000099", title="テスト規則")
+    art1 = ArticleContent(
+        article_id="art_001_第一条",
+        num="1",
+        title="第一条",
+        paragraphs=[
+            ParagraphContent(
+                xml_num="1",
+                sentences=["労働基準法（以下「法」という。）第三十二条の規定を準用する。"],
+            )
+        ],
+    )
+    build_reference_graph([art1], corpus_index=idx, law_meta=curr_meta)
+    ext = [r for r in art1.structured_references if r.law_id]
+    assert len(ext) == 1
+    assert ext[0].law_id == "322AC0000000049"
+    assert ext[0].article_id == "art_032_第三十二条"
+
+
+def test_comma_separated_old_title_trie_regex():
+    from law2markdown.analyzer.corpus_index import LawSummary
+
+    idx = LawCorpusIndex()
+    idx.register(
+        LawSummary(
+            law_id="501AC0000000001",
+            law_num="令和元年法律第一号",
+            title="現行テスト法",
+            old_title="旧テスト甲法, 旧テスト乙法",
+        )
+    )
+    assert "旧テスト甲法" in idx.by_old_title
+    assert "旧テスト乙法" in idx.by_old_title
+    pat = idx.old_title_regex()
+    assert pat is not None
+    assert [m.group(0) for m in pat.finditer("旧テスト甲法及び旧テスト乙法に基づく措置")] == [
+        "旧テスト甲法",
+        "旧テスト乙法",
+    ]

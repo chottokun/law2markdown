@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
+import os
 import re
 import zipfile
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from law2markdown.analyzer.corpus_index import LawCorpusIndex, build_law_summary
+from law2markdown.analyzer.corpus_index import (
+    LawCorpusIndex,
+    LawSummary,
+    parse_law_summary_from_xml,
+)
 from law2markdown.analyzer.reference import (
     _collect_article_text,
     build_reference_graph,
@@ -29,6 +36,8 @@ _MALFORMED_ART_RE = re.compile(
     rf"第{_NUM_CHARS}の{_NUM_CHARS}条|第{_NUM_CHARS}条(?:の{_NUM_CHARS})+条"
 )
 _HISTORICAL_PREFIX_RE = re.compile(r"(?:改正前の|廃止前の|旧)$")
+_OLD_TITLE_BOUNDARY_RE = re.compile(r"[一-龥々ァ-ヶー]")
+_OLD_TITLE_VALID_PREFIX = ("及び", "並びに", "又は", "若しくは")
 
 
 @dataclass
@@ -302,30 +311,39 @@ def _check_text_syntax(
                     evidence=m_mal.group(0),
                 )
             )
-        if corpus_index is not None and corpus_index.by_old_title:
-            for old_title, summaries in corpus_index.by_old_title.items():
-                if not old_title or old_title == meta.title:
+        old_title_re = corpus_index.old_title_regex() if corpus_index is not None else None
+        if old_title_re is not None and corpus_index is not None:
+            seen_old_titles: set[str] = set()
+            for m in old_title_re.finditer(masked):
+                old_title = m.group(0)
+                if not old_title or old_title == meta.title or old_title in seen_old_titles:
                     continue
-                pos = masked.find(old_title)
-                if pos >= 0:
-                    before = masked[:pos]
-                    if _HISTORICAL_PREFIX_RE.search(before):
+                if m.start() > 0:
+                    prev_ch = masked[m.start() - 1]
+                    if _OLD_TITLE_BOUNDARY_RE.match(prev_ch) and not masked[: m.start()].endswith(
+                        _OLD_TITLE_VALID_PREFIX
+                    ):
                         continue
-                    current_titles = ", ".join(sorted({s.title for s in summaries if s.title}))
-                    issues.append(
-                        IntegrityIssue(
-                            category="obsolete_law_title",
-                            severity="warning",
-                            law_id=meta.law_id,
-                            law_title=meta.title,
-                            location=location,
-                            message=(
-                                f"旧法令名 '{old_title}' が引用されています"
-                                f"（現行名: {current_titles}）。"
-                            ),
-                            evidence=old_title,
-                        )
+                before = masked[: m.start()]
+                if _HISTORICAL_PREFIX_RE.search(before):
+                    continue
+                seen_old_titles.add(old_title)
+                summaries = corpus_index.by_old_title.get(old_title, [])
+                current_titles = ", ".join(sorted({s.title for s in summaries if s.title}))
+                issues.append(
+                    IntegrityIssue(
+                        category="obsolete_law_title",
+                        severity="warning",
+                        law_id=meta.law_id,
+                        law_title=meta.title,
+                        location=location,
+                        message=(
+                            f"旧法令名 '{old_title}' が引用されています"
+                            f"（現行名: {current_titles}）。"
+                        ),
+                        evidence=old_title,
                     )
+                )
 
     for art in parsed.articles:
         for p_idx, para in enumerate(art.paragraphs, start=1):
@@ -518,8 +536,51 @@ def audit_xml_file(xml_path: str | Path) -> IntegrityReport:
     )
 
 
+_AUDIT_ZIP_PATH: str = ""
+_AUDIT_CORPUS_INDEX: LawCorpusIndex | None = None
+_AUDIT_CSV_MAP: dict[str, dict[str, Any]] = {}
+_AUDIT_WORKER_ZF: zipfile.ZipFile | None = None
+
+
+def _audit_get_zf() -> zipfile.ZipFile:
+    global _AUDIT_WORKER_ZF
+    if _AUDIT_WORKER_ZF is None:
+        _AUDIT_WORKER_ZF = zipfile.ZipFile(_AUDIT_ZIP_PATH, "r")
+    return _AUDIT_WORKER_ZF
+
+
+def _audit_pass1_worker(task: tuple[str, str]) -> LawSummary:
+    name, law_id = task
+    zf = _audit_get_zf()
+    xml_content = zf.read(name).decode("utf-8", errors="replace")
+    extra_meta = _AUDIT_CSV_MAP.get(law_id, {})
+    is_unexec = (
+        bool(extra_meta["is_unexecuted"]) if extra_meta.get("is_unexecuted") is not None else None
+    )
+    return parse_law_summary_from_xml(
+        xml_content,
+        law_id=law_id,
+        old_title=str(extra_meta.get("old_title", "")),
+        is_unexecuted=is_unexec,
+    )
+
+
+def _audit_pass2_worker(task: tuple[str, str]) -> tuple[int, list[IntegrityIssue]]:
+    name, law_id = task
+    zf = _audit_get_zf()
+    xml_content = zf.read(name).decode("utf-8", errors="replace")
+    parsed = parse_law_xml(xml_content, law_id=law_id)
+    extra_meta = _AUDIT_CSV_MAP.get(law_id, {})
+    if extra_meta.get("is_unexecuted") is not None:
+        parsed.metadata.is_unexecuted = bool(extra_meta["is_unexecuted"])
+    issues = check_law_integrity(parsed, corpus_index=_AUDIT_CORPUS_INDEX)
+    return len(parsed.articles), issues
+
+
 def audit_zip_file(zip_path: str | Path) -> IntegrityReport:
     """Run 2-pass cross-law integrity audit on an e-Gov ZIP archive."""
+    global _AUDIT_ZIP_PATH, _AUDIT_CORPUS_INDEX, _AUDIT_CSV_MAP, _AUDIT_WORKER_ZF
+
     zpath = Path(zip_path)
     csv_map: dict[str, dict[str, Any]] = {}
     corpus_index = LawCorpusIndex()
@@ -533,29 +594,69 @@ def audit_zip_file(zip_path: str | Path) -> IntegrityReport:
                     csv_map.update(parse_law_csv_content(csv_text))
                 except Exception:
                     pass
-
-        for name in zf.namelist():
-            if name.endswith(".xml"):
+            elif name.endswith(".xml"):
                 path_obj = Path(name)
                 law_id = path_obj.parent.name or path_obj.stem
-                xml_content = zf.read(name).decode("utf-8", errors="replace")
-                extra_meta = csv_map.get(law_id, {})
-                parsed = parse_law_xml(xml_content, law_id=law_id)
-                if extra_meta.get("is_unexecuted") is not None:
-                    parsed.metadata.is_unexecuted = bool(extra_meta["is_unexecuted"])
-                summary = build_law_summary(
-                    parsed,
-                    old_title=str(extra_meta.get("old_title", "")),
-                )
-                corpus_index.register(summary)
                 xml_entries.append((name, law_id))
 
-        report = IntegrityReport()
-        for name, law_id in xml_entries:
-            xml_content = zf.read(name).decode("utf-8", errors="replace")
-            parsed = parse_law_xml(xml_content, law_id=law_id)
-            report.laws_checked += 1
-            report.articles_checked += len(parsed.articles)
-            report.issues.extend(check_law_integrity(parsed, corpus_index=corpus_index))
+        cpu_count = os.cpu_count() or 1
+        use_parallel = len(xml_entries) >= 100 and os.name == "posix" and cpu_count > 1
+
+        if not use_parallel:
+            for name, law_id in xml_entries:
+                xml_content = zf.read(name).decode("utf-8", errors="replace")
+                extra_meta = csv_map.get(law_id, {})
+                is_unexec = (
+                    bool(extra_meta["is_unexecuted"])
+                    if extra_meta.get("is_unexecuted") is not None
+                    else None
+                )
+                summary = parse_law_summary_from_xml(
+                    xml_content,
+                    law_id=law_id,
+                    old_title=str(extra_meta.get("old_title", "")),
+                    is_unexecuted=is_unexec,
+                )
+                corpus_index.register(summary)
+
+            report = IntegrityReport()
+            for name, law_id in xml_entries:
+                xml_content = zf.read(name).decode("utf-8", errors="replace")
+                parsed = parse_law_xml(xml_content, law_id=law_id)
+                extra_meta = csv_map.get(law_id, {})
+                if extra_meta.get("is_unexecuted") is not None:
+                    parsed.metadata.is_unexecuted = bool(extra_meta["is_unexecuted"])
+                report.laws_checked += 1
+                report.articles_checked += len(parsed.articles)
+                report.issues.extend(check_law_integrity(parsed, corpus_index=corpus_index))
+            return report
+
+    # Main ZipFile is closed before forking worker processes.
+    max_workers = min(cpu_count, 4)
+    mp_ctx = multiprocessing.get_context("fork")
+    report = IntegrityReport()
+    _AUDIT_ZIP_PATH = str(zpath)
+    _AUDIT_CSV_MAP = csv_map
+    _AUDIT_CORPUS_INDEX = None
+    _AUDIT_WORKER_ZF = None
+    try:
+        with ProcessPoolExecutor(max_workers=max_workers, mp_context=mp_ctx) as executor:
+            for summary in executor.map(_audit_pass1_worker, xml_entries, chunksize=50):
+                corpus_index.register(summary)
+
+        # Warm cached obsolete-title regex and suffix tuples in parent before fork.
+        corpus_index.warm_caches()
+        _AUDIT_CORPUS_INDEX = corpus_index
+
+        with ProcessPoolExecutor(max_workers=max_workers, mp_context=mp_ctx) as executor:
+            for art_count, issues in executor.map(_audit_pass2_worker, xml_entries, chunksize=25):
+                report.laws_checked += 1
+                report.articles_checked += art_count
+                report.issues.extend(issues)
+    finally:
+        _AUDIT_ZIP_PATH = ""
+        _AUDIT_CSV_MAP = {}
+        _AUDIT_CORPUS_INDEX = None
+        _AUDIT_WORKER_ZF = None
 
     return report

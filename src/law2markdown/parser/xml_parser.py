@@ -29,14 +29,28 @@ class ParsedLawData:
     appendices: list[AppdxContent] = field(default_factory=list)
 
 
+_WS_RE = re.compile(r"[ \t]+")
+_XML_PARSER = etree.XMLParser(remove_blank_text=True)
+
+_ITEM_TITLE_TAGS: frozenset[str] = frozenset(
+    ["ItemTitle"] + [f"Subitem{i}Title" for i in range(1, 11)]
+)
+_ITEM_SENTENCE_TAGS: frozenset[str] = frozenset(
+    ["ItemSentence"] + [f"Subitem{i}Sentence" for i in range(1, 11)]
+)
+_SUBITEM_TAGS: frozenset[str] = frozenset(f"Subitem{i}" for i in range(1, 11))
+
+
 def clean_text_asis(element: etree._Element | None) -> str:
     """Extract text as-is while removing Ruby reading tags (<Rt>)."""
     if element is None:
         return ""
+    if len(element) == 0:
+        return _WS_RE.sub(" ", element.text).strip() if element.text else ""
 
-    text_buf = []
+    text_buf: list[str] = []
 
-    def _walk(node: etree._Element):
+    def _walk(node: etree._Element) -> None:
         tag = node.tag if isinstance(node.tag, str) else ""
         if tag == "Rt":
             return
@@ -61,7 +75,7 @@ def clean_text_asis(element: etree._Element | None) -> str:
             text_buf.append(node.tail)
 
     def _extract_inner(node: etree._Element) -> str:
-        res = []
+        res: list[str] = []
         if node.text:
             res.append(node.text)
         for child in node:
@@ -71,8 +85,7 @@ def clean_text_asis(element: etree._Element | None) -> str:
 
     _walk(element)
     cleaned = "".join(text_buf)
-    cleaned = re.sub(r"[ \t]+", " ", cleaned).strip()
-    return cleaned
+    return _WS_RE.sub(" ", cleaned).strip()
 
 
 def parse_table_struct(table_elem: etree._Element) -> TableContent:
@@ -81,9 +94,9 @@ def parse_table_struct(table_elem: etree._Element) -> TableContent:
     has_span = False
     rows: list[TableRow] = []
 
-    for tr in table_elem.findall(".//TableRow"):
+    for tr in table_elem.iter("TableRow"):
         row_cells: list[TableCell] = []
-        for td in tr.findall(".//TableColumn"):
+        for td in tr.iter("TableColumn"):
             rspan = int(td.get("rowspan", "1"))
             cspan = int(td.get("colspan", "1"))
             if rspan > 1 or cspan > 1:
@@ -98,47 +111,25 @@ def parse_table_struct(table_elem: etree._Element) -> TableContent:
 
 def parse_item(item_elem: etree._Element) -> ItemContent:
     """Parse Item, Subitem1~Subitem10 elements recursively."""
-    title_elem = None
-    title_tags = [
-        "ItemTitle",
-        "Subitem1Title",
-        "Subitem2Title",
-        "Subitem3Title",
-        "Subitem4Title",
-        "Subitem5Title",
-    ]
-    for t_name in title_tags:
-        t_node = item_elem.find(f"./{t_name}")
-        if t_node is not None:
-            title_elem = t_node
-            break
-
-    title = clean_text_asis(title_elem)
-    sentences = [
-        clean_text_asis(s)
-        for s in item_elem.findall("./ItemSentence/Sentence")
-        + item_elem.findall("./Subitem1Sentence/Sentence")
-        + item_elem.findall("./Subitem2Sentence/Sentence")
-        if clean_text_asis(s)
-    ]
-
-    tables = [parse_table_struct(t) for t in item_elem.findall("./TableStruct")]
-
+    title = ""
+    sentences: list[str] = []
+    tables: list[TableContent] = []
     subitems: list[ItemContent] = []
-    for tag_name in [
-        "Subitem1",
-        "Subitem2",
-        "Subitem3",
-        "Subitem4",
-        "Subitem5",
-        "Subitem6",
-        "Subitem7",
-        "Subitem8",
-        "Subitem9",
-        "Subitem10",
-    ]:
-        for sub in item_elem.findall(f"./{tag_name}"):
-            subitems.append(parse_item(sub))
+
+    for child in item_elem:
+        tag = child.tag if isinstance(child.tag, str) else ""
+        if not title and tag in _ITEM_TITLE_TAGS:
+            title = clean_text_asis(child)
+        elif tag in _ITEM_SENTENCE_TAGS:
+            for s_node in child:
+                if s_node.tag == "Sentence":
+                    s_txt = clean_text_asis(s_node)
+                    if s_txt:
+                        sentences.append(s_txt)
+        elif tag == "TableStruct":
+            tables.append(parse_table_struct(child))
+        elif tag in _SUBITEM_TAGS:
+            subitems.append(parse_item(child))
 
     return ItemContent(
         num=item_elem.get("Num", ""),
@@ -151,16 +142,30 @@ def parse_item(item_elem: etree._Element) -> ItemContent:
 
 def parse_paragraph(para_elem: etree._Element) -> ParagraphContent:
     """Parse Paragraph element."""
-    p_num = clean_text_asis(para_elem.find("./ParagraphNum"))
-    p_xml_num = para_elem.get("Num", "")
-    sentences = [clean_text_asis(s) for s in para_elem.findall("./ParagraphSentence/Sentence")]
-    items = [parse_item(item) for item in para_elem.findall("./Item")]
-    tables = [parse_table_struct(t) for t in para_elem.findall("./TableStruct")]
+    p_num = ""
+    sentences: list[str] = []
+    items: list[ItemContent] = []
+    tables: list[TableContent] = []
+
+    for child in para_elem:
+        tag = child.tag if isinstance(child.tag, str) else ""
+        if tag == "ParagraphNum":
+            p_num = clean_text_asis(child)
+        elif tag == "ParagraphSentence":
+            for s_node in child:
+                if s_node.tag == "Sentence":
+                    s_txt = clean_text_asis(s_node)
+                    if s_txt:
+                        sentences.append(s_txt)
+        elif tag == "Item":
+            items.append(parse_item(child))
+        elif tag == "TableStruct":
+            tables.append(parse_table_struct(child))
 
     return ParagraphContent(
         num=p_num,
-        xml_num=p_xml_num,
-        sentences=[s for s in sentences if s],
+        xml_num=para_elem.get("Num", ""),
+        sentences=sentences,
         items=items,
         tables=tables,
     )
@@ -268,8 +273,7 @@ def parse_article(
 
 def parse_law_xml(xml_content: str, law_id: str = "") -> ParsedLawData:
     """Parse e-Gov Law XML content to ParsedLawData."""
-    parser = etree.XMLParser(remove_blank_text=True)
-    root = etree.fromstring(xml_content.encode("utf-8"), parser=parser)
+    root = etree.fromstring(xml_content.encode("utf-8"), parser=_XML_PARSER)
     if root.tag != "Law":
         inner_law = root.find(".//Law")
         if inner_law is not None:

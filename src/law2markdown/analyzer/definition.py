@@ -114,47 +114,51 @@ def extract_definitions_from_text(text: str) -> list[TermDefinition]:
     definitions: list[TermDefinition] = []
 
     # Pattern 1: 「用語」とは、...をいう。
-    pattern_explicit = re.compile(r"「([^「」]{1,50})」とは、([^。]{2,500}をいう(?:ものとする)?)")
-    for m in pattern_explicit.finditer(text):
-        term = m.group(1).strip()
-        defn = m.group(2).strip() + "。"
-
-        # Inspect preceding sentence fragment for explicit scope clause
-        sentence_start = max(text.rfind("。", 0, m.start()), text.rfind("\n", 0, m.start())) + 1
-        prefix_in_sentence = text[sentence_start : m.start()]
-        scope_match = re.search(
-            r"((?:この|本)(?:法律|政令|省令|府令|規則|命令|編|章|節|款|目|条|項)において)",
-            prefix_in_sentence,
+    if "とは、" in text:
+        pattern_explicit = re.compile(
+            r"「([^「」]{1,50})」とは、([^。]{2,500}をいう(?:ものとする)?)"
         )
-        scope_phrase = scope_match.group(1) if scope_match else "本法"
-        scope_level, scope_label = _infer_scope_level(scope_phrase)
+        for m in pattern_explicit.finditer(text):
+            term = m.group(1).strip()
+            defn = m.group(2).strip() + "。"
 
-        definitions.append(
-            TermDefinition(
-                term=term,
-                definition_text=defn,
-                scope=scope_label,
-                scope_level=scope_level,
+            # Inspect preceding sentence fragment for explicit scope clause
+            sentence_start = max(text.rfind("。", 0, m.start()), text.rfind("\n", 0, m.start())) + 1
+            prefix_in_sentence = text[sentence_start : m.start()]
+            scope_match = re.search(
+                r"((?:この|本)(?:法律|政令|省令|府令|規則|命令|編|章|節|款|目|条|項)において)",
+                prefix_in_sentence,
             )
-        )
+            scope_phrase = scope_match.group(1) if scope_match else "本法"
+            scope_level, scope_label = _infer_scope_level(scope_phrase)
+
+            definitions.append(
+                TermDefinition(
+                    term=term,
+                    definition_text=defn,
+                    scope=scope_label,
+                    scope_level=scope_level,
+                )
+            )
 
     # Pattern 2: （以下「用語」という。） / （この章において〜） / （この条において〜）
-    pattern_alias = re.compile(
-        r"（([^\s（）]*?(?:以下|(?:この|本)(?:法律|政令|省令|府令|規則|編|章|節|款|目|条|項)において|次条において))"
-        r"「([^「」]{1,50})」という。[）\)]"
-    )
-    for m in pattern_alias.finditer(text):
-        scope_str = m.group(1).strip() or "以下"
-        term = m.group(2).strip()
-        scope_level, scope_label = _infer_scope_level(scope_str)
-        definitions.append(
-            TermDefinition(
-                term=term,
-                definition_text=f"{scope_label}「{term}」と略称または限定定義。",
-                scope=scope_label,
-                scope_level=scope_level,
-            )
+    if "という" in text:
+        pattern_alias = re.compile(
+            r"（([^\s（）]*?(?:以下|(?:この|本)(?:法律|政令|省令|府令|規則|編|章|節|款|目|条|項)において|次条において))"
+            r"「([^「」]{1,50})」という。[）\)]"
         )
+        for m in pattern_alias.finditer(text):
+            scope_str = m.group(1).strip() or "以下"
+            term = m.group(2).strip()
+            scope_level, scope_label = _infer_scope_level(scope_str)
+            definitions.append(
+                TermDefinition(
+                    term=term,
+                    definition_text=f"{scope_label}「{term}」と略称または限定定義。",
+                    scope=scope_label,
+                    scope_level=scope_level,
+                )
+            )
 
     return definitions
 

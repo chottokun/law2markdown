@@ -7,15 +7,23 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from lxml import etree
+
 from law2markdown.analyzer.reference import _collect_article_text
 from law2markdown.models import ArticleContent, LawMetadata
-from law2markdown.parser.xml_parser import ParsedLawData
+from law2markdown.parser.xml_parser import (
+    _XML_PARSER,
+    ParsedLawData,
+    clean_text_asis,
+    generate_article_id,
+)
 
 _ERA = r"(?:明治|大正|昭和|平成|令和)"
 _KNUM = r"[〇零一二三四五六七八九十百千]+"
 _LAW_NUM_BODY = rf"{_ERA}(?:{_KNUM}|元)年[^（）「」、。]{{1,40}}第{_KNUM}号"
 
 _CITE_PAREN_RE = re.compile(rf"（({_LAW_NUM_BODY})(?:。以下「([^「」]+)」という。)?）$")
+_ALIAS_PAREN_TAIL_RE = re.compile(r"（[^（）]{0,40}以下[^（）]{0,30}「[^「」]+」という。?）$")
 _ABBR_DEF_RE = re.compile(
     r"以下((?:この|本)(?:法律|政令|省令|府令|規則|編|章|節|款|目|条)において|)「([^「」]{1,40})」という"
 )
@@ -30,6 +38,29 @@ _BOUNDARY_CHAR_RE = re.compile(r"[一-龥々ァ-ヶー]")
 _VALID_BEFORE_BOUNDARY = ("及び", "並びに", "又は", "若しくは")
 _HIRA_OR_PUNCT_RE = re.compile(r"[ぁ-ゖ、。（）「」＿\s]")
 _LAW_SUFFIX_RE = re.compile(r"(?:法|法律|令|規則|省令|府令|条約|協定|規程|勅令|政令)$")
+
+
+def _build_trie_regex(words: list[str]) -> re.Pattern[str]:
+    """Build a prefix-compressed character-trie alternation regex from non-empty strings."""
+    trie: dict[str, Any] = {}
+    for w in words:
+        node = trie
+        for ch in w:
+            node = node.setdefault(ch, {})
+        node[""] = True
+
+    def _emit(node: dict[str, Any]) -> str:
+        has_end = "" in node
+        children = [(k, v) for k, v in node.items() if k != ""]
+        if not children:
+            return ""
+        parts: list[str] = []
+        for ch, sub in sorted(children):
+            parts.append(re.escape(ch) + _emit(sub))
+        body = parts[0] if len(parts) == 1 else "(?:" + "|".join(parts) + ")"
+        return f"(?:{body})?" if has_end else body
+
+    return re.compile(_emit(trie))
 
 
 def normalize_law_num(law_num: str) -> str:
@@ -106,6 +137,84 @@ def build_law_summary(
     )
 
 
+def parse_law_summary_from_xml(
+    xml_content: str,
+    law_id: str = "",
+    dir_name: str = "",
+    old_title: str = "",
+    is_unexecuted: bool | None = None,
+) -> LawSummary:
+    """Parse lightweight LawSummary directly from XML without full body AST allocation."""
+    root = etree.fromstring(xml_content.encode("utf-8"), parser=_XML_PARSER)
+    law_tag = root if root.tag == "Law" else root.find(".//Law")
+    law_type = law_tag.get("LawType", "") if law_tag is not None else ""
+
+    law_num_el = root.find(".//LawNum")
+    law_num = normalize_law_num(clean_text_asis(law_num_el)) if law_num_el is not None else ""
+
+    title_el = root.find(".//LawBody/LawTitle")
+    if title_el is None:
+        title_el = root.find(".//LawTitle")
+    title = clean_text_asis(title_el) if title_el is not None else ""
+
+    article_ids: dict[str, str] = {}
+    article_titles: dict[str, str] = {}
+    article_order: list[str] = []
+    deleted_articles: set[str] = set()
+    paragraph_counts: dict[str, int] = {}
+    item_nums: dict[tuple[str, int], set[str]] = {}
+
+    main_prov = root.find(".//MainProvision")
+    search_root = main_prov if main_prov is not None else root
+    for art_el in search_root.iter("Article"):
+        num = art_el.get("Num", "")
+        if not num:
+            continue
+        art_title_el = art_el.find("ArticleTitle")
+        art_title = clean_text_asis(art_title_el) if art_title_el is not None else ""
+        art_caption_el = art_el.find("ArticleCaption")
+        art_caption = clean_text_asis(art_caption_el) if art_caption_el is not None else ""
+
+        art_id = generate_article_id(num, art_title)
+        article_ids[num] = art_id
+        article_titles[art_id] = f"{art_title}{art_caption}" if art_caption else art_title
+        article_order.append(num)
+
+        is_deleted = art_el.get("Delete", "").lower() == "true"
+        p_idx = 0
+        first_para_deleted = False
+        for child in art_el:
+            if child.tag != "Paragraph":
+                continue
+            p_idx += 1
+            if p_idx == 1 and not is_deleted and not art_caption:
+                ps = child.find("ParagraphSentence")
+                if ps is not None and clean_text_asis(ps).strip() == "削除":
+                    first_para_deleted = True
+            nums = {it.get("Num", "") for it in child if it.tag == "Item" and it.get("Num")}
+            if nums:
+                item_nums[(num, p_idx)] = nums
+        if is_deleted or (p_idx == 1 and first_para_deleted):
+            deleted_articles.add(num)
+        paragraph_counts[num] = p_idx
+
+    return LawSummary(
+        law_id=law_id,
+        law_num=law_num,
+        title=title,
+        old_title=old_title,
+        dir_name=dir_name,
+        law_type=law_type,
+        is_unexecuted=bool(is_unexecuted) if is_unexecuted is not None else False,
+        article_ids=article_ids,
+        article_titles=article_titles,
+        article_order=article_order,
+        deleted_articles=deleted_articles,
+        paragraph_counts=paragraph_counts,
+        item_nums=item_nums,
+    )
+
+
 class LawCorpusIndex:
     """In-memory cross-law index supporting deterministic lookup by ID, number, or title."""
 
@@ -118,6 +227,12 @@ class LawCorpusIndex:
         self._max_old_title_len: int = 0
         self._title_suffixes2: set[str] = set()
         self._old_title_suffixes2: set[str] = set()
+        self._title_lens_by_suffix3: dict[str, set[int]] = {}
+        self._old_title_lens_by_suffix3: dict[str, set[int]] = {}
+        self._sorted_title_lens_by_suffix3: dict[str, tuple[int, ...]] = {}
+        self._sorted_old_title_lens_by_suffix3: dict[str, tuple[int, ...]] = {}
+        self._old_title_regex_cache: re.Pattern[str] | None = None
+        self._old_title_regex_dirty: bool = True
 
     def register(self, summary: LawSummary) -> None:
         """Register a LawSummary into the corpus index.
@@ -142,15 +257,28 @@ class LawCorpusIndex:
                 self._max_title_len = len(summary.title)
             if len(summary.title) >= 2:
                 self._title_suffixes2.add(summary.title[-2:])
+            if len(summary.title) >= 3:
+                s3 = summary.title[-3:]
+                self._title_lens_by_suffix3.setdefault(s3, set()).add(len(summary.title))
+                self._sorted_title_lens_by_suffix3.pop(s3, None)
 
         if summary.old_title:
-            bucket = self.by_old_title.setdefault(summary.old_title, [])
-            if not any(s.law_id == summary.law_id for s in bucket):
-                bucket.append(summary)
-            if len(summary.old_title) > self._max_old_title_len:
-                self._max_old_title_len = len(summary.old_title)
-            if len(summary.old_title) >= 2:
-                self._old_title_suffixes2.add(summary.old_title[-2:])
+            for raw_old in summary.old_title.split(","):
+                ot = raw_old.strip()
+                if not ot:
+                    continue
+                bucket = self.by_old_title.setdefault(ot, [])
+                if not any(s.law_id == summary.law_id for s in bucket):
+                    bucket.append(summary)
+                    self._old_title_regex_dirty = True
+                if len(ot) > self._max_old_title_len:
+                    self._max_old_title_len = len(ot)
+                if len(ot) >= 2:
+                    self._old_title_suffixes2.add(ot[-2:])
+                if len(ot) >= 3:
+                    s3 = ot[-3:]
+                    self._old_title_lens_by_suffix3.setdefault(s3, set()).add(len(ot))
+                    self._sorted_old_title_lens_by_suffix3.pop(s3, None)
 
     def _pick_unique(self, candidates: list[LawSummary] | None) -> LawSummary | None:
         if not candidates:
@@ -186,46 +314,70 @@ class LawCorpusIndex:
         """Look up a unique law by its exact title."""
         return self._pick_unique(self.by_title.get(title))
 
+    @staticmethod
+    def _has_valid_prefix_boundary(text: str, length: int) -> bool:
+        if length < len(text):
+            prev_ch = text[-length - 1]
+            if _BOUNDARY_CHAR_RE.match(prev_ch) and not text[:-length].endswith(
+                _VALID_BEFORE_BOUNDARY
+            ):
+                return False
+        return True
+
     def resolve_by_title_suffix(self, text: str) -> tuple[str, LawSummary] | None:
         """Find the longest registered law title matching the suffix of text."""
-        if len(text) < 2 or self._max_title_len == 0 or text[-2:] not in self._title_suffixes2:
+        text_len = len(text)
+        if text_len < 2 or self._max_title_len == 0 or text[-2:] not in self._title_suffixes2:
             return None
-        max_len = min(len(text), self._max_title_len)
-        for length in range(max_len, 1, -1):
-            candidate = text[-length:]
-            summary = self.resolve_by_title(candidate)
-            if summary is None:
-                continue
-            if length < len(text):
-                prev_ch = text[-length - 1]
-                if _BOUNDARY_CHAR_RE.match(prev_ch) and not text[:-length].endswith(
-                    _VALID_BEFORE_BOUNDARY
-                ):
-                    continue
-            return candidate, summary
+        if text_len >= 3:
+            s3 = text[-3:]
+            lens_set = self._title_lens_by_suffix3.get(s3)
+            if lens_set is not None:
+                lens = self._sorted_title_lens_by_suffix3.get(s3)
+                if lens is None:
+                    lens = tuple(sorted(lens_set, reverse=True))
+                    self._sorted_title_lens_by_suffix3[s3] = lens
+                for length in lens:
+                    if length > text_len:
+                        continue
+                    candidate = text[-length:]
+                    summary = self.resolve_by_title(candidate)
+                    if summary is not None and self._has_valid_prefix_boundary(text, length):
+                        return candidate, summary
+        candidate2 = text[-2:]
+        summary2 = self.resolve_by_title(candidate2)
+        if summary2 is not None and self._has_valid_prefix_boundary(text, 2):
+            return candidate2, summary2
         return None
 
     def resolve_by_old_title_suffix(self, text: str) -> tuple[str, LawSummary] | None:
         """Find the longest registered obsolete law title matching the suffix of text."""
+        text_len = len(text)
         if (
-            len(text) < 2
+            text_len < 2
             or self._max_old_title_len == 0
             or text[-2:] not in self._old_title_suffixes2
         ):
             return None
-        max_len = min(len(text), self._max_old_title_len)
-        for length in range(max_len, 1, -1):
-            candidate = text[-length:]
-            summary = self._pick_unique(self.by_old_title.get(candidate))
-            if summary is None:
-                continue
-            if length < len(text):
-                prev_ch = text[-length - 1]
-                if _BOUNDARY_CHAR_RE.match(prev_ch) and not text[:-length].endswith(
-                    _VALID_BEFORE_BOUNDARY
-                ):
-                    continue
-            return candidate, summary
+        if text_len >= 3:
+            s3 = text[-3:]
+            lens_set = self._old_title_lens_by_suffix3.get(s3)
+            if lens_set is not None:
+                lens = self._sorted_old_title_lens_by_suffix3.get(s3)
+                if lens is None:
+                    lens = tuple(sorted(lens_set, reverse=True))
+                    self._sorted_old_title_lens_by_suffix3[s3] = lens
+                for length in lens:
+                    if length > text_len:
+                        continue
+                    candidate = text[-length:]
+                    summary = self._pick_unique(self.by_old_title.get(candidate))
+                    if summary is not None and self._has_valid_prefix_boundary(text, length):
+                        return candidate, summary
+        candidate2 = text[-2:]
+        summary2 = self._pick_unique(self.by_old_title.get(candidate2))
+        if summary2 is not None and self._has_valid_prefix_boundary(text, 2):
+            return candidate2, summary2
         return None
 
     def resolve_parent_law(self, title: str) -> LawSummary | None:
@@ -247,6 +399,29 @@ class LawCorpusIndex:
                 if found is not None:
                     return found
         return None
+
+    def old_title_regex(self) -> re.Pattern[str] | None:
+        """Return a cached compiled alternation pattern matching any registered old title."""
+        if not self.by_old_title:
+            return None
+        if self._old_title_regex_dirty or self._old_title_regex_cache is None:
+            titles = sorted((t for t in self.by_old_title if t), key=len, reverse=True)
+            if not titles:
+                self._old_title_regex_cache = None
+            else:
+                self._old_title_regex_cache = _build_trie_regex(titles)
+            self._old_title_regex_dirty = False
+        return self._old_title_regex_cache
+
+    def warm_caches(self) -> None:
+        """Precompute cached regex and sorted suffix length tuples before fork."""
+        self.old_title_regex()
+        for s3, lens_set in self._title_lens_by_suffix3.items():
+            if s3 not in self._sorted_title_lens_by_suffix3:
+                self._sorted_title_lens_by_suffix3[s3] = tuple(sorted(lens_set, reverse=True))
+        for s3, lens_set in self._old_title_lens_by_suffix3.items():
+            if s3 not in self._sorted_old_title_lens_by_suffix3:
+                self._sorted_old_title_lens_by_suffix3[s3] = tuple(sorted(lens_set, reverse=True))
 
 
 def _article_group_key(art: ArticleContent) -> str:
@@ -272,6 +447,8 @@ class LawAbbreviationMap:
 
         for art in articles:
             text = _collect_article_text(art)
+            if "以下" not in text:
+                continue
             grp_key = _article_group_key(art)
             for m in _ABBR_DEF_RE.finditer(text):
                 scope_phrase = m.group(1)
@@ -361,6 +538,16 @@ def make_external_resolver(
                     return "local", ""
                 return "external", found.law_id
             return "external", ""
+
+        # 1b. Law name followed by alias parenthetical (e.g. 労働基準法（以下「法」という。）)
+        if _ALIAS_PAREN_TAIL_RE.search(stripped):
+            before_alias = _ALIAS_PAREN_TAIL_RE.sub("", stripped).rstrip()
+            alias_hit = corpus_index.resolve_by_title_suffix(before_alias)
+            if alias_hit is not None:
+                _, summary = alias_hit
+                if base_law_id(summary.law_id) == curr_base_id:
+                    return "local", ""
+                return "external", summary.law_id
 
         # 2. Relative law reference (同法 / 同令 etc.)
         if _SAME_FOREIGN_RE.search(stripped):

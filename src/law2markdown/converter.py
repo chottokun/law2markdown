@@ -1,8 +1,11 @@
 """Main converter orchestrator for law2markdown."""
 
 import datetime
+import multiprocessing
+import os
 import re
 import zipfile
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +35,62 @@ from law2markdown.renderer.markdown import (
     render_suppl_index_markdown,
     render_suppl_markdown,
 )
+
+_CONV_ZIP_PATH: str = ""
+_CONV_OUTPUT_DIR: str = ""
+_CONV_CORPUS_INDEX: Any | None = None
+_CONV_CSV_MAP: dict[str, dict[str, Any]] = {}
+_CONV_WORKER_ZF: zipfile.ZipFile | None = None
+
+
+def _conv_get_zf() -> zipfile.ZipFile:
+    global _CONV_WORKER_ZF
+    if _CONV_WORKER_ZF is None:
+        _CONV_WORKER_ZF = zipfile.ZipFile(_CONV_ZIP_PATH, "r")
+    return _CONV_WORKER_ZF
+
+
+def _conv_pass1_worker(task: tuple[str, str]) -> Any:
+    from law2markdown.analyzer.corpus_index import parse_law_summary_from_xml
+
+    name, law_id = task
+    zf = _conv_get_zf()
+    xml_content = zf.read(name).decode("utf-8", errors="replace")
+    extra_meta = _CONV_CSV_MAP.get(law_id, {})
+    is_unexec = (
+        bool(extra_meta["is_unexecuted"]) if extra_meta.get("is_unexecuted") is not None else None
+    )
+    return parse_law_summary_from_xml(
+        xml_content,
+        law_id=law_id,
+        old_title=str(extra_meta.get("old_title", "")),
+        is_unexecuted=is_unexec,
+    )
+
+
+def _conv_pass2_worker(
+    task: tuple[str, str, str],
+) -> tuple[Path, str, str, str, bool, Any]:
+    name, law_id, target_dir_name = task
+    zf = _conv_get_zf()
+    xml_content = zf.read(name).decode("utf-8", errors="replace")
+    extra_meta = _CONV_CSV_MAP.get(law_id, {})
+    out_path, parsed_meta = convert_law_xml_content_with_meta(
+        xml_content,
+        _CONV_OUTPUT_DIR,
+        law_id=law_id,
+        target_dir_name=target_dir_name,
+        extra_metadata=extra_meta,
+        corpus_index=_CONV_CORPUS_INDEX,
+    )
+    return (
+        out_path,
+        parsed_meta.law_type,
+        parsed_meta.title,
+        parsed_meta.law_num_text,
+        parsed_meta.is_unexecuted,
+        extra_meta.get("law_type"),
+    )
 
 
 def convert_law_xml_content_with_meta(
@@ -306,49 +365,90 @@ def convert_law_zip_file(
                 except Exception:
                     pass
 
-        # 2. Second pass: discover XML entries, build LawSummary, and avoid holding raw XML in RAM
-        from law2markdown.analyzer.corpus_index import LawCorpusIndex, build_law_summary
+        # 2. Second pass: discover XML entries and build lightweight LawSummary
+        from law2markdown.analyzer.corpus_index import (
+            LawCorpusIndex,
+            LawSummary,
+            parse_law_summary_from_xml,
+        )
 
-        xml_entries: list[dict[str, Any]] = []
+        raw_xml_entries: list[tuple[str, str]] = []
         for name in zf.namelist():
             if name.endswith(".xml"):
                 path_obj = Path(name)
                 law_id = path_obj.parent.name or path_obj.stem
+                raw_xml_entries.append((name, law_id))
+
+        cpu_count = os.cpu_count() or 1
+        use_parallel = len(raw_xml_entries) >= 100 and os.name == "posix" and cpu_count > 1
+
+        summaries: list[LawSummary] = []
+        if use_parallel:
+            # Close parent ZipFile before fork so workers open independent FDs cleanly.
+            zf.close()
+            max_workers = min(cpu_count, 4)
+            mp_ctx = multiprocessing.get_context("fork")
+            global _CONV_ZIP_PATH, _CONV_OUTPUT_DIR, _CONV_CORPUS_INDEX
+            global _CONV_CSV_MAP, _CONV_WORKER_ZF
+            _CONV_ZIP_PATH = str(zip_path)
+            _CONV_OUTPUT_DIR = output_dir
+            _CONV_CORPUS_INDEX = None
+            _CONV_CSV_MAP = csv_map
+            _CONV_WORKER_ZF = None
+            try:
+                with ProcessPoolExecutor(max_workers=max_workers, mp_context=mp_ctx) as executor:
+                    summaries = list(
+                        executor.map(_conv_pass1_worker, raw_xml_entries, chunksize=50)
+                    )
+            except Exception:
+                _CONV_ZIP_PATH = ""
+                _CONV_OUTPUT_DIR = ""
+                _CONV_CORPUS_INDEX = None
+                _CONV_CSV_MAP = {}
+                _CONV_WORKER_ZF = None
+                raise
+        else:
+            for name, law_id in raw_xml_entries:
                 xml_bytes = zf.read(name)
                 xml_content = xml_bytes.decode("utf-8", errors="replace")
-
                 extra_meta = csv_map.get(law_id, {})
-                parsed = parse_law_xml(xml_content, law_id=law_id)
-                meta = parsed.metadata
-                if extra_meta.get("is_unexecuted") is not None:
-                    meta.is_unexecuted = bool(extra_meta["is_unexecuted"])
-                summary = build_law_summary(
-                    parsed,
-                    old_title=str(extra_meta.get("old_title", "")),
+                is_unexec = (
+                    bool(extra_meta["is_unexecuted"])
+                    if extra_meta.get("is_unexecuted") is not None
+                    else None
+                )
+                summaries.append(
+                    parse_law_summary_from_xml(
+                        xml_content,
+                        law_id=law_id,
+                        old_title=str(extra_meta.get("old_title", "")),
+                        is_unexecuted=is_unexec,
+                    )
                 )
 
-                clean_title = re.sub(r"[^\w]", "", meta.title)
-                if len(clean_title) > 20:
-                    clean_title = clean_title[:20] + "…"
-                base_dir_name = clean_title or law_id or "unknown_law"
+        xml_entries: list[dict[str, Any]] = []
+        for (name, law_id), summary in zip(raw_xml_entries, summaries, strict=True):
+            extra_meta = csv_map.get(law_id, {})
+            clean_title = re.sub(r"[^\w]", "", summary.title)
+            if len(clean_title) > 20:
+                clean_title = clean_title[:20] + "…"
+            base_dir_name = clean_title or law_id or "unknown_law"
 
-                enforce_date = str(extra_meta.get("enforce_date") or meta.enforce_date or "")
-                promulgate_date = str(
-                    extra_meta.get("promulgate_date") or meta.promulgate_date or ""
-                )
+            enforce_date = str(extra_meta.get("enforce_date") or "")
+            promulgate_date = str(extra_meta.get("promulgate_date") or "")
 
-                xml_entries.append(
-                    {
-                        "name": name,
-                        "law_id": law_id,
-                        "summary": summary,
-                        "extra_meta": extra_meta,
-                        "base_dir_name": base_dir_name,
-                        "enforce_date": enforce_date,
-                        "promulgate_date": promulgate_date,
-                        "is_unexecuted": bool(extra_meta.get("is_unexecuted", False)),
-                    }
-                )
+            xml_entries.append(
+                {
+                    "name": name,
+                    "law_id": law_id,
+                    "summary": summary,
+                    "extra_meta": extra_meta,
+                    "base_dir_name": base_dir_name,
+                    "enforce_date": enforce_date,
+                    "promulgate_date": promulgate_date,
+                    "is_unexecuted": bool(extra_meta.get("is_unexecuted", False)),
+                }
+            )
 
         # 3. Deterministic sorting & LawCorpusIndex population
         grouped_by_dir: dict[str, list[dict[str, Any]]] = {}
@@ -385,30 +485,66 @@ def convert_law_zip_file(
             "Constitution": "憲法",
         }
 
-        for entry in xml_entries:
-            xml_content = zf.read(entry["name"]).decode("utf-8", errors="replace")
-            out_path, parsed_meta = convert_law_xml_content_with_meta(
-                xml_content,
-                output_dir,
-                law_id=entry["law_id"],
-                target_dir_name=entry["target_dir_name"],
-                extra_metadata=entry["extra_meta"],
-                corpus_index=corpus_index,
-            )
-            output_paths.append(out_path)
+        if use_parallel:
+            corpus_index.warm_caches()
+            tasks = [
+                (entry["name"], entry["law_id"], entry["target_dir_name"]) for entry in xml_entries
+            ]
+            _CONV_CORPUS_INDEX = corpus_index
+            try:
+                with ProcessPoolExecutor(
+                    max_workers=min(cpu_count, 4), mp_context=mp_ctx
+                ) as executor:
+                    for (
+                        out_path,
+                        law_type,
+                        title,
+                        law_num_text,
+                        is_unexec_res,
+                        extra_law_type,
+                    ) in executor.map(_conv_pass2_worker, tasks, chunksize=25):
+                        output_paths.append(out_path)
+                        law_type_name = extra_law_type or law_type_map.get(law_type, "その他")
+                        processed_laws.append(
+                            {
+                                "dir_name": out_path.name,
+                                "title": title,
+                                "law_num": law_num_text,
+                                "law_type_name": law_type_name,
+                                "is_unexecuted": is_unexec_res,
+                            }
+                        )
+            finally:
+                _CONV_ZIP_PATH = ""
+                _CONV_OUTPUT_DIR = ""
+                _CONV_CORPUS_INDEX = None
+                _CONV_CSV_MAP = {}
+                _CONV_WORKER_ZF = None
+        else:
+            for entry in xml_entries:
+                xml_content = zf.read(entry["name"]).decode("utf-8", errors="replace")
+                out_path, parsed_meta = convert_law_xml_content_with_meta(
+                    xml_content,
+                    output_dir,
+                    law_id=entry["law_id"],
+                    target_dir_name=entry["target_dir_name"],
+                    extra_metadata=entry["extra_meta"],
+                    corpus_index=corpus_index,
+                )
+                output_paths.append(out_path)
 
-            law_type_name = entry["extra_meta"].get("law_type") or law_type_map.get(
-                parsed_meta.law_type, "その他"
-            )
-            processed_laws.append(
-                {
-                    "dir_name": out_path.name,
-                    "title": parsed_meta.title,
-                    "law_num": parsed_meta.law_num_text,
-                    "law_type_name": law_type_name,
-                    "is_unexecuted": parsed_meta.is_unexecuted,
-                }
-            )
+                law_type_name = entry["extra_meta"].get("law_type") or law_type_map.get(
+                    parsed_meta.law_type, "その他"
+                )
+                processed_laws.append(
+                    {
+                        "dir_name": out_path.name,
+                        "title": parsed_meta.title,
+                        "law_num": parsed_meta.law_num_text,
+                        "law_type_name": law_type_name,
+                        "is_unexecuted": parsed_meta.is_unexecuted,
+                    }
+                )
 
     # 5. Export Root index.md
     if processed_laws:
