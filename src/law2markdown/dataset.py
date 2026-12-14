@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import os
 import re
 import tarfile
 import urllib.error
@@ -13,6 +14,16 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+try:
+    import yaml
+except ImportError:  # pragma: no cover
+    yaml = None  # type: ignore[assignment]
+
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader) if yaml is not None else None
+_UNPARSED = object()
+_YAML_RESERVED_LITERALS = frozenset({"null", "~", "true", "false", "yes", "no", "on", "off"})
+_YAML_FORBIDDEN_INLINE_CHARS = frozenset("\"'{}[]#:")
 
 logger = logging.getLogger(__name__)
 
@@ -93,22 +104,148 @@ def download_law_xml(law_id: str, output_path: Path) -> Path:
     return output_path
 
 
+def _parse_fm_scalar(v: str) -> Any:
+    if v == "[]":
+        return []
+    if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+        if "\\" not in v and '"' not in v[1:-1]:
+            return v[1:-1]
+        try:
+            return json.loads(v)
+        except ValueError:
+            return _UNPARSED
+    if v == "true":
+        return True
+    if v == "false":
+        return False
+    if v.isascii() and v.isdigit():
+        return int(v)
+    if (
+        not v
+        or v.lower() in _YAML_RESERVED_LITERALS
+        or v[0] in "-?!&*@`|>+."
+        or v[0].isdigit()
+        or any(c in _YAML_FORBIDDEN_INLINE_CHARS for c in v)
+    ):
+        return _UNPARSED
+    return v
+
+
+def _fast_parse_frontmatter_yaml(fm_raw: str) -> dict[str, Any] | None:
+    """Parse common OKF article frontmatter patterns without invoking full YAML lexer."""
+    meta: dict[str, Any] = {}
+    lines = fm_raw.splitlines()
+    i = 0
+    n = len(lines)
+
+    while i < n:
+        line = lines[i]
+        if not line or line.startswith("#"):
+            i += 1
+            continue
+        if line[0] == " " or ":" not in line:
+            return None
+        k, rest = line.split(":", 1)
+        k = k.strip()
+        if not k or k == "---" or k[0] in "\"'-":
+            return None
+        v = rest.strip()
+
+        if v == "":
+            i += 1
+            if i < n and lines[i].startswith("  - "):
+                items: list[Any] = []
+                while i < n and lines[i].startswith("  - "):
+                    item_val = lines[i][4:].strip()
+                    if len(item_val) >= 2 and item_val[0] == '"' and item_val[-1] == '"':
+                        val = _parse_fm_scalar(item_val)
+                        if val is _UNPARSED:
+                            return None
+                        items.append(val)
+                        i += 1
+                    elif ":" in item_val and not item_val.startswith("'"):
+                        sk, sv = item_val.split(":", 1)
+                        val = _parse_fm_scalar(sv.strip())
+                        if val is _UNPARSED:
+                            return None
+                        obj: dict[str, Any] = {sk.strip(): val}
+                        i += 1
+                        while i < n and lines[i].startswith("    "):
+                            if lines[i].startswith("      ") or ":" not in lines[i]:
+                                return None
+                            sk2, sv2 = lines[i].strip().split(":", 1)
+                            val2 = _parse_fm_scalar(sv2.strip())
+                            if val2 is _UNPARSED:
+                                return None
+                            obj[sk2.strip()] = val2
+                            i += 1
+                        items.append(obj)
+                    else:
+                        val = _parse_fm_scalar(item_val)
+                        if val is _UNPARSED:
+                            return None
+                        items.append(val)
+                        i += 1
+                if i < n and lines[i].startswith("  "):
+                    return None
+                meta[k] = items
+            elif i < n and lines[i].startswith("  "):
+                submap: dict[str, Any] = {}
+                while i < n and lines[i].startswith("  ") and not lines[i].startswith("  - "):
+                    if lines[i].startswith("   ") or ":" not in lines[i]:
+                        return None
+                    sk, sv = lines[i].strip().split(":", 1)
+                    val = _parse_fm_scalar(sv.strip())
+                    if val is _UNPARSED:
+                        return None
+                    submap[sk.strip()] = val
+                    i += 1
+                if i < n and lines[i].startswith("  "):
+                    return None
+                meta[k] = submap
+            else:
+                meta[k] = None
+            continue
+
+        val = _parse_fm_scalar(v)
+        if val is _UNPARSED:
+            return None
+        meta[k] = val
+        i += 1
+
+    return meta
+
+
 def parse_frontmatter(content: str) -> tuple[dict[str, Any], str]:
     """MarkdownからYAML Frontmatterと本文を分離する."""
-    match = re.match(r"^---\n(.*?)\n---\n*(.*)$", content, re.DOTALL)
-    if not match:
-        return {}, content
-    fm_raw = match.group(1)
-    body = match.group(2)
+    fm_raw: str | None = None
+    body = content
+    if content.startswith("---\n"):
+        end_idx = content.find("\n---", 4)
+        if end_idx >= 0:
+            after_fence = end_idx + 4
+            if after_fence == len(content) or content[after_fence] == "\n":
+                fm_raw = content[4:end_idx]
+                body = content[after_fence:].lstrip("\n")
+
+    if fm_raw is None:
+        match = re.match(r"^---\n(.*?)\n---\n*(.*)$", content, re.DOTALL)
+        if not match:
+            return {}, content
+        fm_raw = match.group(1)
+        body = match.group(2)
 
     try:
-        import yaml
-
-        meta = yaml.safe_load(fm_raw)
-        return (meta if isinstance(meta, dict) else {}), body
+        meta = _fast_parse_frontmatter_yaml(fm_raw)
+        if meta is None:
+            if yaml is None or _YAML_LOADER is None:
+                raise RuntimeError("PyYAML is not available")
+            loaded = yaml.load(fm_raw, Loader=_YAML_LOADER)
+            meta = loaded if isinstance(loaded, dict) else {}
+        return meta, body
     except Exception:
         # Fallback naive parser
-        meta: dict[str, Any] = {}
+        meta = {}
         for line in fm_raw.splitlines():
             if ":" in line and not line.startswith(" "):
                 k, v = line.split(":", 1)
@@ -120,37 +257,44 @@ def collect_article_records(kb_dir: Path) -> list[LawArticleRecord]:
     """生成済ナレッジベースから条文データを収集する."""
     records: list[LawArticleRecord] = []
 
-    for article_file in kb_dir.glob("**/articles/*.md"):
-        if article_file.name == "index.md":
+    for dirpath, dirnames, filenames in os.walk(kb_dir):
+        dirnames.sort()
+        if os.path.basename(dirpath) != "articles":
             continue
-        text = article_file.read_text(encoding="utf-8")
-        meta, body = parse_frontmatter(text)
+        dirnames.clear()
+        art_dir = Path(dirpath)
+        for fname in sorted(filenames):
+            if not fname.endswith(".md") or fname == "index.md":
+                continue
+            article_file = art_dir / fname
+            text = article_file.read_text(encoding="utf-8")
+            meta, body = parse_frontmatter(text)
 
-        article_num = str(meta.get("article_num", "")).strip()
-        if not article_num:
-            continue
+            article_num = str(meta.get("article_num", "")).strip()
+            if not article_num:
+                continue
 
-        child_anchors = meta.get("child_anchors", [])
-        child_anchors_json = (
-            json.dumps(child_anchors, ensure_ascii=False) if child_anchors else "[]"
-        )
-
-        records.append(
-            LawArticleRecord(
-                law_id=str(meta.get("law_id", "")),
-                law_num=str(meta.get("law_num", "")),
-                law_title=str(meta.get("title", "")).split(" ")[0],
-                article_num=article_num,
-                hierarchy_path=str(meta.get("hierarchy_path", "")),
-                title=str(meta.get("title", "")),
-                content=body,
-                outbound_references=meta.get("outbound_references", []),
-                inbound_references=meta.get("inbound_references", []),
-                defined_terms=meta.get("defined_terms", []),
-                child_anchors_json=child_anchors_json,
-                external_references=meta.get("external_references", []),
+            child_anchors = meta.get("child_anchors", [])
+            child_anchors_json = (
+                json.dumps(child_anchors, ensure_ascii=False) if child_anchors else "[]"
             )
-        )
+
+            records.append(
+                LawArticleRecord(
+                    law_id=str(meta.get("law_id", "")),
+                    law_num=str(meta.get("law_num", "")),
+                    law_title=str(meta.get("title", "")).split(" ")[0],
+                    article_num=article_num,
+                    hierarchy_path=str(meta.get("hierarchy_path", "")),
+                    title=str(meta.get("title", "")),
+                    content=body,
+                    outbound_references=meta.get("outbound_references", []),
+                    inbound_references=meta.get("inbound_references", []),
+                    defined_terms=meta.get("defined_terms", []),
+                    child_anchors_json=child_anchors_json,
+                    external_references=meta.get("external_references", []),
+                )
+            )
     return records
 
 
