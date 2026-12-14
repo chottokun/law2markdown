@@ -339,7 +339,7 @@ export function GraphTab({
           },
         },
         {
-          selector: 'node[kind="macro"][lawType="省令"]',
+          selector: 'node[kind="macro"][lawType="府省令"]',
           style: {
             'background-color': '#10b981',
             'border-color': '#6ee7b7',

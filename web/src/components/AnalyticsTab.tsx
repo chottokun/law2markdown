@@ -1,23 +1,38 @@
 import {
+  ArcElement,
   BarController,
   BarElement,
   CategoryScale,
   Chart,
+  type ChartConfiguration,
+  type ChartType,
+  DoughnutController,
   Legend,
   LinearScale,
   Tooltip,
 } from 'chart.js';
-import { Download, Play, Terminal } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { BarChart3, Download, Play, Table2, Terminal } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { computeLawTypeDistribution } from '../lib/analyticsHelpers';
 import { SQL_PRESETS } from '../lib/constants';
 import { fetchAnalyticsSummary, runSandboxSql } from '../lib/queries';
 import { rowsToCsv } from '../lib/sqlSafety';
-import type { AnalyticsSummary, SqlQueryResult } from '../lib/types';
+import type { AnalyticsSummary, LawCatalogEntry, SqlQueryResult } from '../lib/types';
 
-Chart.register(BarController, CategoryScale, LinearScale, BarElement, Tooltip, Legend);
+Chart.register(
+  BarController,
+  DoughnutController,
+  CategoryScale,
+  LinearScale,
+  BarElement,
+  ArcElement,
+  Tooltip,
+  Legend,
+);
 
 interface AnalyticsTabProps {
-  onOpenLawInViewer: (lawId: string) => void;
+  catalog?: LawCatalogEntry[];
+  onOpenLawInViewer: (lawId: string, articleNum?: string) => void;
   onNotify: (kind: 'info' | 'success' | 'error', text: string) => void;
 }
 
@@ -33,7 +48,25 @@ function triggerDownload(filename: string, mimeType: string, content: string) {
   URL.revokeObjectURL(url);
 }
 
-export function AnalyticsTab({ onOpenLawInViewer, onNotify }: AnalyticsTabProps) {
+function createSafeChart<TType extends ChartType>(
+  canvas: HTMLCanvasElement | null,
+  config: ChartConfiguration<TType>,
+): Chart | null {
+  if (!canvas) return null;
+  try {
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    return new Chart(canvas, config as ChartConfiguration);
+  } catch {
+    return null;
+  }
+}
+
+export function AnalyticsTab({
+  catalog = [],
+  onOpenLawInViewer,
+  onNotify,
+}: AnalyticsTabProps) {
   const [summary, setSummary] = useState<AnalyticsSummary | null>(null);
   const [loadingSummary, setLoadingSummary] = useState(true);
 
@@ -41,10 +74,14 @@ export function AnalyticsTab({ onOpenLawInViewer, onNotify }: AnalyticsTabProps)
   const [sqlResult, setSqlResult] = useState<SqlQueryResult | null>(null);
   const [sqlError, setSqlError] = useState<string | null>(null);
   const [runningSql, setRunningSql] = useState(false);
+  const [sqlViewMode, setSqlViewMode] = useState<'table' | 'chart'>('table');
 
   const eraCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const lawTypeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const topArticlesCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const topTermsCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const externalInboundCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const sqlChartCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -66,52 +103,172 @@ export function AnalyticsTab({ onOpenLawInViewer, onNotify }: AnalyticsTabProps)
     };
   }, []);
 
-  // Chart.js インスタンス描画
+  const lawTypeDist = useMemo(() => {
+    const dist =
+      summary?.lawTypeDistribution && summary.lawTypeDistribution.length > 0
+        ? summary.lawTypeDistribution
+        : computeLawTypeDistribution(catalog);
+    return dist.filter((d) => d.count > 0);
+  }, [summary?.lawTypeDistribution, catalog]);
+
+  // サマリー用 Chart.js インスタンス描画
   useEffect(() => {
     if (!summary) return;
     const charts: Chart[] = [];
 
-    if (eraCanvasRef.current) {
-      charts.push(
-        new Chart(eraCanvasRef.current, {
-          type: 'bar',
+    const pushChart = (chart: Chart | null) => {
+      if (chart) charts.push(chart);
+    };
+
+    pushChart(
+      createSafeChart(eraCanvasRef.current, {
+        type: 'bar',
+        data: {
+          labels: summary.eraDistribution.map((d) => d.era),
+          datasets: [
+            {
+              label: '法令数',
+              data: summary.eraDistribution.map((d) => d.count),
+              backgroundColor: ['#64748b', '#94a3b8', '#38bdf8', '#818cf8', '#10b981', '#475569'],
+              borderRadius: 6,
+            },
+          ],
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: { legend: { display: false } },
+          scales: {
+            x: { ticks: { color: '#cbd5e1' }, grid: { display: false } },
+            y: { ticks: { color: '#94a3b8' }, grid: { color: 'rgba(148,163,184,0.12)' } },
+          },
+        },
+      }),
+    );
+
+    if (lawTypeDist.length > 0) {
+      pushChart(
+        createSafeChart(lawTypeCanvasRef.current, {
+          type: 'doughnut',
           data: {
-            labels: summary.eraDistribution.map((d) => d.era),
+            labels: lawTypeDist.map((d) => d.lawType),
             datasets: [
               {
                 label: '法令数',
-                data: summary.eraDistribution.map((d) => d.count),
-                backgroundColor: ['#64748b', '#94a3b8', '#38bdf8', '#818cf8', '#10b981', '#475569'],
-                borderRadius: 6,
+                data: lawTypeDist.map((d) => d.count),
+                backgroundColor: [
+                  '#f43f5e',
+                  '#38bdf8',
+                  '#f59e0b',
+                  '#94a3b8',
+                  '#10b981',
+                  '#a78bfa',
+                  '#64748b',
+                ],
+                borderColor: '#111827',
+                borderWidth: 2,
               },
             ],
           },
           options: {
             responsive: true,
             maintainAspectRatio: false,
-            plugins: { legend: { display: false } },
-            scales: {
-              x: { ticks: { color: '#cbd5e1' }, grid: { display: false } },
-              y: { ticks: { color: '#94a3b8' }, grid: { color: 'rgba(148,163,184,0.12)' } },
+            cutout: '58%',
+            plugins: {
+              legend: {
+                position: 'right',
+                labels: { color: '#cbd5e1', boxWidth: 12, padding: 12 },
+              },
             },
           },
         }),
       );
     }
 
-    if (topArticlesCanvasRef.current) {
-      charts.push(
-        new Chart(topArticlesCanvasRef.current, {
+    pushChart(
+      createSafeChart(topArticlesCanvasRef.current, {
+        type: 'bar',
+        data: {
+          labels: summary.topLawsByArticles.map((d) =>
+            d.law_title.length > 14 ? `${d.law_title.slice(0, 14)}…` : d.law_title,
+          ),
+          datasets: [
+            {
+              label: '条文数',
+              data: summary.topLawsByArticles.map((d) => d.count),
+              backgroundColor: '#38bdf8',
+              borderRadius: 4,
+            },
+          ],
+        },
+        options: {
+          indexAxis: 'y',
+          responsive: true,
+          maintainAspectRatio: false,
+          onClick: (_evt, elements) => {
+            if (elements.length > 0) {
+              const target = summary.topLawsByArticles[elements[0].index];
+              if (target) onOpenLawInViewer(target.law_id);
+            }
+          },
+          plugins: { legend: { display: false } },
+          scales: {
+            x: { ticks: { color: '#94a3b8' }, grid: { color: 'rgba(148,163,184,0.12)' } },
+            y: { ticks: { color: '#cbd5e1', font: { size: 11 } }, grid: { display: false } },
+          },
+        },
+      }),
+    );
+
+    pushChart(
+      createSafeChart(topTermsCanvasRef.current, {
+        type: 'bar',
+        data: {
+          labels: summary.topLawsByTerms.map((d) =>
+            d.law_title.length > 14 ? `${d.law_title.slice(0, 14)}…` : d.law_title,
+          ),
+          datasets: [
+            {
+              label: '定義用語数',
+              data: summary.topLawsByTerms.map((d) => d.count),
+              backgroundColor: '#10b981',
+              borderRadius: 4,
+            },
+          ],
+        },
+        options: {
+          indexAxis: 'y',
+          responsive: true,
+          maintainAspectRatio: false,
+          onClick: (_evt, elements) => {
+            if (elements.length > 0) {
+              const target = summary.topLawsByTerms[elements[0].index];
+              if (target) onOpenLawInViewer(target.law_id);
+            }
+          },
+          plugins: { legend: { display: false } },
+          scales: {
+            x: { ticks: { color: '#94a3b8' }, grid: { color: 'rgba(148,163,184,0.12)' } },
+            y: { ticks: { color: '#cbd5e1', font: { size: 11 } }, grid: { display: false } },
+          },
+        },
+      }),
+    );
+
+    const extInbound = summary.topLawsByExternalInbound ?? [];
+    if (extInbound.length > 0) {
+      pushChart(
+        createSafeChart(externalInboundCanvasRef.current, {
           type: 'bar',
           data: {
-            labels: summary.topLawsByArticles.map((d) =>
+            labels: extInbound.map((d) =>
               d.law_title.length > 14 ? `${d.law_title.slice(0, 14)}…` : d.law_title,
             ),
             datasets: [
               {
-                label: '条文数',
-                data: summary.topLawsByArticles.map((d) => d.count),
-                backgroundColor: '#38bdf8',
+                label: '他法令からの被参照数',
+                data: extInbound.map((d) => d.count),
+                backgroundColor: '#f59e0b',
                 borderRadius: 4,
               },
             ],
@@ -122,46 +279,7 @@ export function AnalyticsTab({ onOpenLawInViewer, onNotify }: AnalyticsTabProps)
             maintainAspectRatio: false,
             onClick: (_evt, elements) => {
               if (elements.length > 0) {
-                const idx = elements[0].index;
-                const target = summary.topLawsByArticles[idx];
-                if (target) onOpenLawInViewer(target.law_id);
-              }
-            },
-            plugins: { legend: { display: false } },
-            scales: {
-              x: { ticks: { color: '#94a3b8' }, grid: { color: 'rgba(148,163,184,0.12)' } },
-              y: { ticks: { color: '#cbd5e1', font: { size: 11 } }, grid: { display: false } },
-            },
-          },
-        }),
-      );
-    }
-
-    if (topTermsCanvasRef.current) {
-      charts.push(
-        new Chart(topTermsCanvasRef.current, {
-          type: 'bar',
-          data: {
-            labels: summary.topLawsByTerms.map((d) =>
-              d.law_title.length > 14 ? `${d.law_title.slice(0, 14)}…` : d.law_title,
-            ),
-            datasets: [
-              {
-                label: '定義用語数',
-                data: summary.topLawsByTerms.map((d) => d.count),
-                backgroundColor: '#10b981',
-                borderRadius: 4,
-              },
-            ],
-          },
-          options: {
-            indexAxis: 'y',
-            responsive: true,
-            maintainAspectRatio: false,
-            onClick: (_evt, elements) => {
-              if (elements.length > 0) {
-                const idx = elements[0].index;
-                const target = summary.topLawsByTerms[idx];
+                const target = extInbound[elements[0].index];
                 if (target) onOpenLawInViewer(target.law_id);
               }
             },
@@ -180,7 +298,80 @@ export function AnalyticsTab({ onOpenLawInViewer, onNotify }: AnalyticsTabProps)
         chart.destroy();
       }
     };
-  }, [summary]);
+  }, [summary, lawTypeDist]);
+
+  const sqlChartSpec = useMemo(() => {
+    if (!sqlResult || sqlResult.rows.length < 2 || sqlResult.rows.length > 50) {
+      return null;
+    }
+    const cols = sqlResult.columns;
+    const numericCol = cols.find((col) => {
+      if (col === 'law_id' || col === 'article_num') return false;
+      let numericHits = 0;
+      for (const row of sqlResult.rows) {
+        const v = row[col];
+        if (typeof v === 'number' && Number.isFinite(v)) {
+          numericHits++;
+        } else if (typeof v === 'bigint') {
+          numericHits++;
+        } else if (typeof v === 'string' && v.trim() !== '' && !Number.isNaN(Number(v))) {
+          numericHits++;
+        }
+      }
+      return numericHits === sqlResult.rows.length;
+    });
+    if (!numericCol) return null;
+
+    const labelCol =
+      cols.find((c) => c === 'law_title' || c === 'title') ??
+      cols.find((c) => c !== numericCol && c !== 'law_id' && c !== 'article_num') ??
+      cols.find((c) => c !== numericCol);
+    if (!labelCol) return null;
+    return { labelCol, numericCol };
+  }, [sqlResult]);
+
+  useEffect(() => {
+    if (sqlViewMode !== 'chart' || !sqlResult || !sqlChartSpec) return;
+    const topRows = sqlResult.rows.slice(0, 25);
+    const chart = createSafeChart(sqlChartCanvasRef.current, {
+      type: 'bar',
+      data: {
+        labels: topRows.map((row) => {
+          const raw = String(row[sqlChartSpec.labelCol] ?? '');
+          return raw.length > 20 ? `${raw.slice(0, 20)}…` : raw;
+        }),
+        datasets: [
+          {
+            label: sqlChartSpec.numericCol,
+            data: topRows.map((row) => Number(row[sqlChartSpec.numericCol] ?? 0)),
+            backgroundColor: '#38bdf8',
+            borderRadius: 4,
+          },
+        ],
+      },
+      options: {
+        indexAxis: 'y',
+        responsive: true,
+        maintainAspectRatio: false,
+        onClick: (_evt, elements) => {
+          if (elements.length > 0) {
+            const row = topRows[elements[0].index];
+            const lid = typeof row?.law_id === 'string' ? row.law_id : '';
+            const art = typeof row?.article_num === 'string' ? row.article_num : undefined;
+            if (lid) onOpenLawInViewer(lid, art);
+          }
+        },
+        plugins: { legend: { display: false } },
+        scales: {
+          x: { ticks: { color: '#94a3b8' }, grid: { color: 'rgba(148,163,184,0.12)' } },
+          y: { ticks: { color: '#cbd5e1', font: { size: 11 } }, grid: { display: false } },
+        },
+      },
+    });
+    return () => {
+      chart?.destroy();
+    };
+  }, [sqlViewMode, sqlResult, sqlChartSpec]);
 
   const handleRunSql = async () => {
     setSqlError(null);
@@ -188,12 +379,16 @@ export function AnalyticsTab({ onOpenLawInViewer, onNotify }: AnalyticsTabProps)
     try {
       const result = await runSandboxSql(sqlText);
       setSqlResult(result);
+      setSqlViewMode('table');
     } catch (err) {
       setSqlError(err instanceof Error ? err.message : 'クエリの実行に失敗しました');
     } finally {
       setRunningSql(false);
     }
   };
+
+  const hasLawIdCol = sqlResult?.columns.includes('law_id') ?? false;
+  const hasArticleNumCol = sqlResult?.columns.includes('article_num') ?? false;
 
   return (
     <div className="analytics-scroll">
@@ -219,6 +414,12 @@ export function AnalyticsTab({ onOpenLawInViewer, onNotify }: AnalyticsTabProps)
                 <div className="kpi-label">抽出された条文参照数</div>
                 <div className="kpi-value">{summary.totalOutboundEdges.toLocaleString()}</div>
               </div>
+              {summary.totalExternalEdges !== undefined && (
+                <div className="kpi-card">
+                  <div className="kpi-label">他法令参照エッジ数</div>
+                  <div className="kpi-value">{summary.totalExternalEdges.toLocaleString()}</div>
+                </div>
+              )}
               <div className="kpi-card">
                 <div className="kpi-label">抽出された定義用語数</div>
                 <div className="kpi-value">{summary.totalDefinedTerms.toLocaleString()}</div>
@@ -232,6 +433,14 @@ export function AnalyticsTab({ onOpenLawInViewer, onNotify }: AnalyticsTabProps)
                   <canvas ref={eraCanvasRef} />
                 </div>
               </div>
+              {lawTypeDist.length > 0 && (
+                <div className="panel-card">
+                  <h3>法令種別の分布</h3>
+                  <div className="chart-wrap">
+                    <canvas ref={lawTypeCanvasRef} />
+                  </div>
+                </div>
+              )}
               <div className="panel-card">
                 <h3>
                   <span>条文数 Top 15 法令</span>
@@ -250,6 +459,17 @@ export function AnalyticsTab({ onOpenLawInViewer, onNotify }: AnalyticsTabProps)
                   <canvas ref={topTermsCanvasRef} />
                 </div>
               </div>
+              {(summary.topLawsByExternalInbound?.length ?? 0) > 0 && (
+                <div className="panel-card">
+                  <h3>
+                    <span>他法令からの被参照数 Top 15</span>
+                    <span style={{ fontSize: '0.74rem', color: '#94a3b8' }}>棒クリックで開く</span>
+                  </h3>
+                  <div className="chart-wrap">
+                    <canvas ref={externalInboundCanvasRef} />
+                  </div>
+                </div>
+              )}
             </div>
           </>
         )}
@@ -318,7 +538,27 @@ export function AnalyticsTab({ onOpenLawInViewer, onNotify }: AnalyticsTabProps)
             </div>
 
             {sqlResult && sqlResult.rows.length > 0 && (
-              <div style={{ display: 'flex', gap: '0.45rem' }}>
+              <div style={{ display: 'flex', gap: '0.45rem', alignItems: 'center', flexWrap: 'wrap' }}>
+                {sqlChartSpec && (
+                  <div className="segmented" style={{ width: 'auto' }}>
+                    <button
+                      type="button"
+                      className={sqlViewMode === 'table' ? 'active' : ''}
+                      onClick={() => setSqlViewMode('table')}
+                    >
+                      <Table2 size={13} style={{ marginRight: '0.25rem', verticalAlign: '-2px' }} />
+                      テーブル
+                    </button>
+                    <button
+                      type="button"
+                      className={sqlViewMode === 'chart' ? 'active' : ''}
+                      onClick={() => setSqlViewMode('chart')}
+                    >
+                      <BarChart3 size={13} style={{ marginRight: '0.25rem', verticalAlign: '-2px' }} />
+                      チャート
+                    </button>
+                  </div>
+                )}
                 <button
                   type="button"
                   className="btn"
@@ -358,37 +598,87 @@ export function AnalyticsTab({ onOpenLawInViewer, onNotify }: AnalyticsTabProps)
           )}
 
           {sqlResult && sqlResult.columns.length > 0 && (
-            <div className="table-wrap">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    {sqlResult.columns.map((col) => (
-                      <th key={col}>{col}</th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {sqlResult.rows.map((row, idx) => (
-                    <tr key={idx}>
-                      {sqlResult.columns.map((col) => {
-                        const val = row[col];
-                        const display =
-                          val === null || val === undefined
-                            ? ''
-                            : Array.isArray(val) || typeof val === 'object'
-                              ? JSON.stringify(val)
-                              : String(val);
-                        return (
-                          <td key={col} title={display}>
-                            {display}
-                          </td>
-                        );
-                      })}
+            sqlViewMode === 'chart' && sqlChartSpec ? (
+              <div className="chart-wrap" style={{ marginTop: '0.85rem', height: '320px' }}>
+                <canvas ref={sqlChartCanvasRef} />
+              </div>
+            ) : (
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      {sqlResult.columns.map((col) => (
+                        <th key={col}>{col}</th>
+                      ))}
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody>
+                    {sqlResult.rows.map((row, idx) => {
+                      const rowLawId =
+                        hasLawIdCol && row.law_id !== null && row.law_id !== undefined
+                          ? String(row.law_id)
+                          : '';
+                      const rowArticleNum =
+                        hasArticleNumCol &&
+                        row.article_num !== null &&
+                        row.article_num !== undefined
+                          ? String(row.article_num)
+                          : '';
+
+                      return (
+                        <tr key={idx}>
+                          {sqlResult.columns.map((col) => {
+                            const val = row[col];
+                            const display =
+                              val === null || val === undefined
+                                ? ''
+                                : Array.isArray(val) || typeof val === 'object'
+                                  ? JSON.stringify(val)
+                                  : String(val);
+
+                            if (col === 'law_id' && rowLawId) {
+                              return (
+                                <td key={col} title={display}>
+                                  <button
+                                    type="button"
+                                    className="sql-link-btn"
+                                    onClick={() =>
+                                      onOpenLawInViewer(rowLawId, rowArticleNum || undefined)
+                                    }
+                                  >
+                                    {display}
+                                  </button>
+                                </td>
+                              );
+                            }
+
+                            if (col === 'article_num' && rowLawId && rowArticleNum) {
+                              return (
+                                <td key={col} title={display}>
+                                  <button
+                                    type="button"
+                                    className="sql-link-btn"
+                                    onClick={() => onOpenLawInViewer(rowLawId, rowArticleNum)}
+                                  >
+                                    {display}
+                                  </button>
+                                </td>
+                              );
+                            }
+
+                            return (
+                              <td key={col} title={display}>
+                                {display}
+                              </td>
+                            );
+                          })}
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )
           )}
         </section>
       </div>
