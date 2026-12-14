@@ -262,7 +262,12 @@ def convert_law_xml_content(
     return path
 
 
-def convert_law_xml_file(xml_path: str, output_dir: str, law_id: str = "") -> Path:
+def convert_law_xml_file(
+    xml_path: str,
+    output_dir: str,
+    law_id: str = "",
+    integrity_report_path: str | Path | None = None,
+) -> Path:
     """Convert a single XML file."""
     path = Path(xml_path)
     content = path.read_text(encoding="utf-8")
@@ -271,10 +276,19 @@ def convert_law_xml_file(xml_path: str, output_dir: str, law_id: str = "") -> Pa
     if not target_law_id:
         target_law_id = path.stem
 
-    return convert_law_xml_content(content, output_dir, law_id=target_law_id)
+    out_path = convert_law_xml_content(content, output_dir, law_id=target_law_id)
+    if integrity_report_path is not None:
+        from law2markdown.analyzer.integrity import audit_xml_file
+
+        audit_xml_file(path).write_json(integrity_report_path)
+    return out_path
 
 
-def convert_law_zip_file(zip_path: str, output_dir: str) -> list[Path]:
+def convert_law_zip_file(
+    zip_path: str,
+    output_dir: str,
+    integrity_report_path: str | Path | None = None,
+) -> list[Path]:
     """Convert all XML files inside a ZIP archive with CSV metadata enrichment."""
     zpath = Path(zip_path)
     output_paths: list[Path] = []
@@ -403,5 +417,10 @@ def convert_law_zip_file(zip_path: str, output_dir: str) -> list[Path]:
         r_fm = render_root_index_frontmatter(timestamp=iso_timestamp)
         r_body = render_root_index_markdown(processed_laws)
         root_index_path.write_text(f"{r_fm}\n\n{r_body}\n", encoding="utf-8")
+
+    if integrity_report_path is not None:
+        from law2markdown.analyzer.integrity import audit_zip_file
+
+        audit_zip_file(zpath).write_json(integrity_report_path)
 
     return output_paths
