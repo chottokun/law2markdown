@@ -5,7 +5,7 @@ description: e-Gov 法令 XML および CSV ファイルから OKF 準拠 Markdo
 status: stable
 generated:
   by: agent/antigravity
-  at: 2026-12-14T20:54:00+09:00
+  at: 2026-12-15T06:59:00+09:00
 tags:
   - architecture
   - pipeline
@@ -66,6 +66,7 @@ flowchart TD
 | `law2markdown.validator` | 出力ファイル群の相対リンク完全性検証（他法令リンク含むリンク切れ404の自動検出） |
 | `law2markdown.query` | エージェント向け探索コア関数（`get_article`, `get_hierarchy`, `trace_references`, `lookup_term`, `resolve_yomikae`）の実装 |
 | `law2markdown.mcp_server` | Model Context Protocol (MCP) stdio JSON-RPC サーバー |
+| `law2markdown.dataset` | Parquet（`external_references`, `yomikae_rules_json` 含む）・`laws_summary.json`（`macroGraph`, `lawTypeDistribution`, 外部参照統計含む）・軽量監査 `laws_integrity.json`・Markdown アーカイブ生成および HF 公開 |
 | `law2markdown.cli` | コマンドラインインターフェース（`law2md convert`, `convert-zip`, `audit`, `query`, `mcp`, `dataset`） |
 
 ## 4. 関連概念
