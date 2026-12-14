@@ -221,3 +221,144 @@ extra: null
     assert fb_meta["note"] == "複数行の\nコメント\n"
     assert fb_meta["extra"] is None
     assert fb_body == "本文\n"
+
+
+def test_yomikae_parquet_macro_graph_and_integrity_summary() -> None:
+    from law2markdown.analyzer.integrity import IntegrityIssue, IntegrityReport
+    from law2markdown.dataset import export_integrity_summary_json
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        base = Path(tmpdir)
+
+        # Law A (省令) citing Law B (法律) + having yomikae.json
+        law_a_dir = base / "施行規則A"
+        (law_a_dir / "articles").mkdir(parents=True)
+        (law_a_dir / "yomikae.json").write_text(
+            json.dumps(
+                {
+                    "law_id": "501M60000000001",
+                    "rules": [
+                        {
+                            "source_article_id": "art_001_第一条",
+                            "source_paragraph": 1,
+                            "target_law_id": "322AC0000000049",
+                            "target_article_num": "32",
+                            "target_paragraph": None,
+                            "before_text": "使用者",
+                            "after_text": "特定使用者",
+                            "kind": "inline",
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        (law_a_dir / "articles" / "art_001_第一条.md").write_text(
+            """---
+title: "施行規則A 第一条"
+law_id: "501M60000000001"
+law_num: "令和元年厚生労働省令第一号"
+article_num: "1"
+hierarchy_path: "施行規則A > 第一条"
+outbound_references: []
+inbound_references: []
+external_references:
+  - "322AC0000000049#art_032_第三十二条"
+---
+本文A
+""",
+            encoding="utf-8",
+        )
+
+        # Law B (法律)
+        law_b_dir = base / "労働基準法"
+        (law_b_dir / "articles").mkdir(parents=True)
+        (law_b_dir / "articles" / "art_032_第三十二条.md").write_text(
+            """---
+title: "労働基準法 第三十二条"
+law_id: "322AC0000000049"
+law_num: "昭和二十二年法律第四十九号"
+article_num: "32"
+hierarchy_path: "労働基準法 > 第三十二条"
+outbound_references: []
+inbound_references: []
+---
+本文B
+""",
+            encoding="utf-8",
+        )
+
+        records = collect_article_records(base)
+        assert len(records) == 2
+        rec_a = next(r for r in records if r.law_id == "501M60000000001")
+        parsed_rules = json.loads(rec_a.yomikae_rules_json)
+        assert len(parsed_rules) == 1
+        assert parsed_rules[0]["after_text"] == "特定使用者"
+
+        pq_path = base / "laws.parquet"
+        export_articles_parquet(records, pq_path)
+        table = pq.read_table(pq_path)
+        assert "yomikae_rules_json" in table.column_names
+
+        summary_path = base / "laws_summary.json"
+        export_summary_json(records, summary_path)
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        analytics = summary["analytics"]
+        assert analytics["totalExternalEdges"] == 1
+        type_map = {d["lawType"]: d["count"] for d in analytics["lawTypeDistribution"]}
+        assert type_map["法律"] == 1
+        assert type_map["府省令"] == 1
+        assert analytics["topLawsByExternalInbound"][0]["law_id"] == "322AC0000000049"
+        assert analytics["topLawsByExternalOutbound"][0]["law_id"] == "501M60000000001"
+        macro = summary["macroGraph"]
+        assert {n["law_id"] for n in macro["nodes"]} == {"501M60000000001", "322AC0000000049"}
+        assert macro["edges"] == [
+            {"source": "501M60000000001", "target": "322AC0000000049", "weight": 1}
+        ]
+
+        # Integrity summary capping and Japanese article_num extraction
+        issues = [
+            IntegrityIssue(
+                category="missing_ref_target",
+                severity="error",
+                law_id="501M60000000001",
+                law_title="施行規則A",
+                location="第十二条の二 第1項",
+                message="参照先がありません",
+                evidence="第99条",
+            ),
+            IntegrityIssue(
+                category="missing_ref_target",
+                severity="error",
+                law_id="501M60000000001",
+                law_title="施行規則A",
+                location="第十三条",
+                message="参照先がありません2",
+                evidence="第98条",
+            ),
+            IntegrityIssue(
+                category="unbalanced_brackets",
+                severity="warning",
+                law_id="322AC0000000049",
+                law_title="労働基準法",
+                location="第三十二条 第2項",
+                message="括弧不一致",
+                evidence="（",
+            ),
+        ]
+        report = IntegrityReport(laws_checked=2, articles_checked=2, issues=issues)
+        int_path = base / "laws_integrity.json"
+        export_integrity_summary_json(report, int_path, max_issues_per_category=1)
+        int_data = json.loads(int_path.read_text(encoding="utf-8"))
+        assert int_data["laws_checked"] == 2
+        assert int_data["total_issues"] == 3
+        assert int_data["counts_by_category"] == {
+            "missing_ref_target": 2,
+            "unbalanced_brackets": 1,
+        }
+        assert len(int_data["issues"]) == 2
+        missing_issue = next(i for i in int_data["issues"] if i["category"] == "missing_ref_target")
+        assert missing_issue["article_num"] == "12_2"
+        assert int_data["top_laws"][0]["law_id"] == "501M60000000001"
+        assert int_data["top_laws"][0]["total"] == 2
