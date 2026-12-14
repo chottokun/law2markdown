@@ -50,6 +50,11 @@ class LawArticleRecord:
     inbound_references: list[str]
     defined_terms: list[str]
     child_anchors_json: str
+    external_references: list[str] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.external_references is None:
+            self.external_references = []
 
 
 EGOV_BULK_ALL_XML_URL = "https://laws.e-gov.go.jp/bulkdownload?file_section=1&only_xml_flag=true"
@@ -143,6 +148,7 @@ def collect_article_records(kb_dir: Path) -> list[LawArticleRecord]:
                 inbound_references=meta.get("inbound_references", []),
                 defined_terms=meta.get("defined_terms", []),
                 child_anchors_json=child_anchors_json,
+                external_references=meta.get("external_references", []),
             )
         )
     return records
@@ -166,6 +172,7 @@ def export_articles_parquet(records: list[LawArticleRecord], output_parquet_path
         "content": [r.content for r in records],
         "outbound_references": [r.outbound_references for r in records],
         "inbound_references": [r.inbound_references for r in records],
+        "external_references": [r.external_references for r in records],
         "defined_terms": [r.defined_terms for r in records],
         "child_anchors_json": [r.child_anchors_json for r in records],
     }
@@ -181,6 +188,7 @@ def export_articles_parquet(records: list[LawArticleRecord], output_parquet_path
             ("content", pa.string()),
             ("outbound_references", pa.list_(pa.string())),
             ("inbound_references", pa.list_(pa.string())),
+            ("external_references", pa.list_(pa.string())),
             ("defined_terms", pa.list_(pa.string())),
             ("child_anchors_json", pa.string()),
         ]

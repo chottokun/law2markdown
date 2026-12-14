@@ -224,6 +224,7 @@ def trace_references(
 
     outbound_ids = fm.get("outbound_references", [])
     inbound_ids = fm.get("inbound_references", [])
+    external_ids = fm.get("external_references", [])
 
     def _resolve_refs(ref_list: list[str]) -> list[dict[str, str]]:
         resolved = []
@@ -236,6 +237,36 @@ def trace_references(
                 resolved.append({"article_id": ref_id, "title": ref_id})
         return resolved
 
+    def _resolve_external_refs(ref_list: list[str]) -> list[dict[str, str]]:
+        resolved = []
+        for ext_ref in ref_list:
+            if "#" in ext_ref:
+                ext_law_id, ext_art_id = ext_ref.split("#", 1)
+            else:
+                ext_law_id, ext_art_id = ext_ref, ""
+            ext_law_dir = _find_law_dir(kb_dir, ext_law_id)
+            title = ext_ref
+            if ext_law_dir is not None:
+                if ext_art_id:
+                    t_file = ext_law_dir / "articles" / f"{ext_art_id}.md"
+                    if t_file.exists():
+                        t_fm, _ = _parse_frontmatter(t_file.read_text(encoding="utf-8"))
+                        title = t_fm.get("title", ext_ref)
+                else:
+                    idx_file = ext_law_dir / "index.md"
+                    if idx_file.exists():
+                        t_fm, _ = _parse_frontmatter(idx_file.read_text(encoding="utf-8"))
+                        title = t_fm.get("title", ext_law_id)
+            resolved.append(
+                {
+                    "law_id": ext_law_id,
+                    "article_id": ext_art_id,
+                    "ref": ext_ref,
+                    "title": title,
+                }
+            )
+        return resolved
+
     result: dict[str, Any] = {
         "found": True,
         "law": law_dir.name,  # type: ignore
@@ -245,6 +276,7 @@ def trace_references(
 
     if direction in ("outbound", "both"):
         result["outbound_references"] = _resolve_refs(outbound_ids)
+        result["external_references"] = _resolve_external_refs(external_ids)
     if direction in ("inbound", "both"):
         result["inbound_references"] = _resolve_refs(inbound_ids)
 

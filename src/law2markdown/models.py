@@ -113,6 +113,7 @@ class ArticleContent:
     is_deleted: bool = False
     outbound_references: list[str] = field(default_factory=list)
     inbound_references: list[str] = field(default_factory=list)
+    external_references: list[str] = field(default_factory=list)
     structured_references: list[ReferenceTarget] = field(default_factory=list)
     defined_terms: list[str] = field(default_factory=list)
     referenced_terms: list[str] = field(default_factory=list)

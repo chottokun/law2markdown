@@ -72,6 +72,11 @@ def render_article_frontmatter(
     else:
         lines.append("inbound_references: []")
 
+    if art.external_references:
+        lines.append("external_references:")
+        for ref in art.external_references:
+            lines.append(f'  - "{ref}"')
+
     if art.defined_terms:
         lines.append("defined_terms:")
         for term in art.defined_terms:

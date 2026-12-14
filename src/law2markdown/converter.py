@@ -40,6 +40,7 @@ def convert_law_xml_content_with_meta(
     law_id: str = "",
     target_dir_name: str = "",
     extra_metadata: dict[str, Any] | None = None,
+    corpus_index: Any | None = None,
 ) -> tuple[Path, LawMetadata]:
     """Convert XML content and return Path and LawMetadata."""
     parsed = parse_law_xml(xml_content, law_id=law_id)
@@ -87,7 +88,12 @@ def convert_law_xml_content_with_meta(
     iso_timestamp = datetime.datetime.now(datetime.UTC).isoformat()
 
     # Build reference graph and definition registry
-    build_reference_graph(parsed.articles, parsed.appendices)
+    build_reference_graph(
+        parsed.articles,
+        parsed.appendices,
+        corpus_index=corpus_index,
+        law_meta=meta,
+    )
     definitions = build_definition_registry(parsed.articles)
     articles_map = {a.article_id: a for a in parsed.articles}
     appendices_map = {app.appdx_id: app for app in parsed.appendices}
@@ -101,6 +107,7 @@ def convert_law_xml_content_with_meta(
             articles_map=articles_map,
             appendices_map=appendices_map,
             definitions=definitions,
+            corpus_index=corpus_index,
         )
         fm = render_article_frontmatter(meta, art, timestamp=iso_timestamp)
         art_file.write_text(f"{fm}\n\n{body}\n", encoding="utf-8")
@@ -262,7 +269,9 @@ def convert_law_zip_file(zip_path: str, output_dir: str) -> list[Path]:
                 except Exception:
                     pass
 
-        # 2. Second pass: discover XML entries and parse metadata for pre-resolution
+        # 2. Second pass: discover XML entries, build LawSummary, and avoid holding raw XML in RAM
+        from law2markdown.analyzer.corpus_index import LawCorpusIndex, build_law_summary
+
         xml_entries: list[dict[str, Any]] = []
         for name in zf.namelist():
             if name.endswith(".xml"):
@@ -272,9 +281,14 @@ def convert_law_zip_file(zip_path: str, output_dir: str) -> list[Path]:
                 xml_content = xml_bytes.decode("utf-8", errors="replace")
 
                 extra_meta = csv_map.get(law_id, {})
-                # Lightweight parse for law title and metadata
                 parsed = parse_law_xml(xml_content, law_id=law_id)
                 meta = parsed.metadata
+                if extra_meta.get("is_unexecuted") is not None:
+                    meta.is_unexecuted = bool(extra_meta["is_unexecuted"])
+                summary = build_law_summary(
+                    parsed,
+                    old_title=str(extra_meta.get("old_title", "")),
+                )
 
                 clean_title = re.sub(r"[^\w]", "", meta.title)
                 if len(clean_title) > 20:
@@ -290,7 +304,7 @@ def convert_law_zip_file(zip_path: str, output_dir: str) -> list[Path]:
                     {
                         "name": name,
                         "law_id": law_id,
-                        "xml_content": xml_content,
+                        "summary": summary,
                         "extra_meta": extra_meta,
                         "base_dir_name": base_dir_name,
                         "enforce_date": enforce_date,
@@ -299,12 +313,12 @@ def convert_law_zip_file(zip_path: str, output_dir: str) -> list[Path]:
                     }
                 )
 
-        # 3. Deterministic sorting:
-        # Sort duplicate base_dir_names by enforce_date, promulgate_date, law_id
+        # 3. Deterministic sorting & LawCorpusIndex population
         grouped_by_dir: dict[str, list[dict[str, Any]]] = {}
         for entry in xml_entries:
             grouped_by_dir.setdefault(entry["base_dir_name"], []).append(entry)
 
+        corpus_index = LawCorpusIndex()
         for base_name, entries in grouped_by_dir.items():
             # Sort entries deterministically: executed before unexecuted,
             # older enforce_date first, then law_id
@@ -321,9 +335,10 @@ def convert_law_zip_file(zip_path: str, output_dir: str) -> list[Path]:
                     entry["target_dir_name"] = base_name
                 else:
                     entry["target_dir_name"] = f"{base_name}_{idx + 1}"
+                entry["summary"].dir_name = entry["target_dir_name"]
+                corpus_index.register(entry["summary"])
 
-        # 4. Third pass: perform actual conversion directly to target_dir_name
-        # Keep original XML order or sorted order for output
+        # 4. Third pass: stream XML again and perform conversion with corpus_index
         law_type_map = {
             "Act": "法律",
             "CabinetOrder": "政令",
@@ -334,12 +349,14 @@ def convert_law_zip_file(zip_path: str, output_dir: str) -> list[Path]:
         }
 
         for entry in xml_entries:
+            xml_content = zf.read(entry["name"]).decode("utf-8", errors="replace")
             out_path, parsed_meta = convert_law_xml_content_with_meta(
-                entry["xml_content"],
+                xml_content,
                 output_dir,
                 law_id=entry["law_id"],
                 target_dir_name=entry["target_dir_name"],
                 extra_metadata=entry["extra_meta"],
+                corpus_index=corpus_index,
             )
             output_paths.append(out_path)
 

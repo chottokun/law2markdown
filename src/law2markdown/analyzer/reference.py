@@ -645,8 +645,10 @@ def build_reference_graph(
     articles: list[ArticleContent],
     appendices: list[AppdxContent] | None = None,
     external_resolver: Any | None = None,
+    corpus_index: Any | None = None,
+    law_meta: Any | None = None,
 ) -> None:
-    """Analyze citations in articles and populate outbound, inbound, and structured references."""
+    """Analyze citations in articles and populate outbound, inbound, and external references."""
     art_by_num: dict[str, ArticleContent] = {}
     table_by_title: dict[str, AppdxContent] = {}
 
@@ -659,9 +661,23 @@ def build_reference_graph(
             if app.appdx_type == "table":
                 table_by_title[app.title] = app
 
+    abbr_map_obj: Any | None = None
+    if corpus_index is not None and law_meta is not None and external_resolver is None:
+        from law2markdown.analyzer.corpus_index import LawAbbreviationMap, make_external_resolver
+
+        abbr_map_obj = LawAbbreviationMap(law_meta, articles, corpus_index)
+
     for art_idx, art in enumerate(articles):
         out_refs: set[str] = set()
+        ext_refs: set[str] = set()
         structured: list[ReferenceTarget] = []
+
+        art_resolver = external_resolver
+        if art_resolver is None and corpus_index is not None and law_meta is not None:
+            from law2markdown.analyzer.corpus_index import make_external_resolver
+
+            per_art_abbr = abbr_map_obj.for_article(art) if abbr_map_obj is not None else {}
+            art_resolver = make_external_resolver(law_meta.law_id, corpus_index, per_art_abbr)
 
         # Walk paragraphs and items with position context for relative refs (前項 / 前号)
         for p_idx, para in enumerate(art.paragraphs, start=1):
@@ -675,7 +691,7 @@ def build_reference_graph(
                         art_idx=art_idx,
                         para_idx=p_idx,
                         item_idx=None,
-                        external_resolver=external_resolver,
+                        external_resolver=art_resolver,
                     )
                 )
 
@@ -684,6 +700,7 @@ def build_reference_graph(
                 p_num_cur: int,
                 cur_art_idx: int,
                 acc: list[ReferenceTarget],
+                resolver_fn: Any,
             ) -> None:
                 for i_idx, item in enumerate(items, start=1):
                     i_text = " ".join(item.sentences)
@@ -696,18 +713,35 @@ def build_reference_graph(
                                 art_idx=cur_art_idx,
                                 para_idx=p_num_cur,
                                 item_idx=i_idx,
-                                external_resolver=external_resolver,
+                                external_resolver=resolver_fn,
                             )
                         )
                     if item.subitems:
-                        _walk_items(item.subitems, p_num_cur, cur_art_idx, acc)
+                        _walk_items(item.subitems, p_num_cur, cur_art_idx, acc, resolver_fn)
 
-            _walk_items(para.items, p_idx, art_idx, structured)
+            _walk_items(para.items, p_idx, art_idx, structured, art_resolver)
 
-        # Populate outbound_references for resolved intra-law articles
+        # Populate outbound_references and external_references
         for ref in structured:
-            if not ref.law_id and ref.article_id and ref.article_id != art.article_id:
-                out_refs.add(ref.article_id)
+            if not ref.law_id:
+                if ref.article_id and ref.article_id != art.article_id:
+                    out_refs.add(ref.article_id)
+            else:
+                if corpus_index is not None:
+                    target_law = corpus_index.resolve_by_id(ref.law_id)
+                    if target_law is not None:
+                        target_art_id = (
+                            target_law.article_ids.get(ref.article_num, "")
+                            if ref.article_num
+                            else ""
+                        )
+                        ref.article_id = target_art_id
+                        if target_art_id:
+                            ext_refs.add(f"{ref.law_id}#{target_art_id}")
+                        else:
+                            ext_refs.add(ref.law_id)
+                else:
+                    ext_refs.add(ref.law_id)
 
         # Resolve table citations from masked full article text
         full_text = _collect_article_text(art)
@@ -727,6 +761,7 @@ def build_reference_graph(
 
         art.structured_references = structured
         art.outbound_references = sorted(out_refs)
+        art.external_references = sorted(ext_refs)
 
     # Build inbound references (reverse index)
     inbound_map: dict[str, set[str]] = {a.article_id: set() for a in articles}
