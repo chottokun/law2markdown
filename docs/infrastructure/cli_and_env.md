@@ -5,7 +5,7 @@ description: Python 3.12+ / uv 環境構成および law2md CLI コマンドの�
 status: stable
 generated:
   by: agent/antigravity
-  at: 2026-12-14T20:54:00+09:00
+  at: 2026-12-15T06:59:00+09:00
 tags:
   - infrastructure
   - cli
@@ -98,7 +98,7 @@ uv run law2md mcp -d <output_dir>
 
 ### 3.6 データセット構築・配信 (`dataset`)
 
-日本の主要法令または全法令を取得し、Parquetテーブル（Hugging Face向け）およびMarkdownアーカイブ（GitHub Releases向け）を構築・自動公開します。
+日本の主要法令または全法令を取得し、Parquetテーブル（`laws_articles.parquet`：`yomikae_rules_json` カラム含む）、集計 JSON（`laws_summary.json`：`macroGraph`・`lawTypeDistribution` 含む）、軽量監査サマリー JSON（`laws_integrity.json`）およびMarkdownアーカイブを構築・自動公開します。
 
 ```bash
 # 主要法令（憲法、民法、刑法、商法等）の取得・変換・Parquet/アーカイブ構築・Hugging Face公開
@@ -110,6 +110,7 @@ uv run law2md dataset build --scope core --upload-hf --repo-id "Chottokun/japan-
   - `-o, --output-dir`: ナレッジベース出力ディレクトリ
   - `--parquet-out`: Parquetファイル出力先
   - `--archive-out`: Markdownアーカイブ出力先（`.tar.zst` または `.tar.gz`）
+  - `--skip-audit`: `laws_integrity.json` 監査サマリー生成をスキップ
   - `--upload-hf`: Hugging Face Datasets への自動アップロード
   - `--repo-id`: Hugging Face データセットID（例: `Chottokun/japan-laws-md`）
   - `--token`: HF アクセストークン（未指定時は `HF_TOKEN` 環境変数）

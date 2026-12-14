@@ -31,13 +31,14 @@ print(article["content"])  # 条文本文（Markdown）
 [GitHub Releases](https://github.com/chottokun/law2markdown/releases) または [Hugging Face Files](https://huggingface.co/datasets/Chottokun/japan-laws-md/tree/main) から `laws-markdown.tar.gz` をダウンロードして解凍することで、条文単位で相互リンクされたローカルナレッジベースとして利用できます。
 
 ### Web ビューワー＆分析ダッシュボード (GitHub Pages)
-`web/` 配下に、Hugging Face 上の `laws_articles.parquet`（および事前集計 JSON `laws_summary.json`）をブラウザ内の **DuckDB-Wasm** から直接クエリする静的 Web アプリ（[日本法令 Explorer](https://chottokun.github.io/law2markdown/)）を含んでいます。
+`web/` 配下に、Hugging Face 上の `laws_articles.parquet`（および事前集計 JSON `laws_summary.json` / `laws_integrity.json`）をブラウザ内の **DuckDB-Wasm** から直接クエリする静的 Web アプリ（[日本法令 Explorer](https://chottokun.github.io/law2markdown/)）を含んでいます（旧 Parquet / 旧 JSON スキーマにも自動フォールバック対応）。
 
-* **条文ビューワー**: 法令一覧フィルタ、階層ツリー目次、全法令横断キーワード検索、参照条文・他法令参照ジャンプ（`external_references` 対応・旧 Parquet スキーマ自動フォールバック）、RAG プロンプト用コピー
-* **参照ネットワーク**: Cytoscape.js による同一法令内の条文間参照グラフ（ハブ条文強調・孤立ノードフィルタ・ズーム操作・リンク・トレーサーおよび他法令参照リンク表示）
+* **条文ビューワー**: 法令一覧フィルタ、階層ツリー目次、全法令横断キーワード検索、条・項・号アンカーバー、法定用語ハイライト＆ポップオーバー、本文内リンクのインターセプト＆クイックプレビュー、他法令参照ジャンプ（`external_references`）、読替え・準用（`yomikae_rules_json`）の仮想展開＆行/インライン Diff 比較、RAG プロンプト用コピー
+* **参照ネットワーク**: Cytoscape.js による 3 モード切替（`法令内` / `他法令 1-hop` エゴネットワーク / `法令間マップ` マクロエコシステム図）、ハブ条文強調・孤立ノードフィルタ・種別フィルタ・クリックプレビュー＆ビューワー遷移
 * **新旧 Diff ビューワー**: 同一法令の複数バージョン（現行版・未施行改正版など）を行単位の差分で比較
 * **横断・法定用語辞典**: `defined_terms` に基づく主要定義用語ランキングおよび法令横断での定義規定比較
-* **アナリティクス & SQL Sandbox**: Chart.js による元号別分布・条文数/定義用語数ランキング、読み取り専用 SQL クエリ実行（CSV/JSON エクスポート対応）
+* **アナリティクス & SQL Sandbox**: Chart.js による元号別・法令種別（ドーナツ）分布、条文数・定義用語数・他法令被参照数ランキング、読み取り専用 SQL クエリの結果セル（`law_id`/`article_num`）からのワンクリックジャンプ、テーブル/チャート表示切替、CSV/JSON エクスポート
+* **原本監査 (Audit)**: `laws_integrity.json`（またはローカル監査 JSON アップロード）に基づく参照先不在・削除条文参照・読替え字句不一致等の検査結果一覧、カテゴリ別フィルタ、問題条文への直接ジャンプ
 
 ```bash
 # ローカルで Web アプリを起動する場合 (Node.js 20+)
@@ -139,7 +140,7 @@ uv run law2md mcp -d ./output
 
 ### 6. データセット構築・Hugging Face 公開 (`dataset`)
 
-主要基本法令（`--scope core`）または全法令（`--scope all`）の取得・変換・Parquet 出力・アーカイブ化・Hugging Face へのアップロードを行います。
+主要基本法令（`--scope core`）または全法令（`--scope all`）の取得・変換・Parquet（`yomikae_rules_json` 含む）出力・集計サマリー（`laws_summary.json`）・軽量監査サマリー（`laws_integrity.json`、`--skip-audit` で省略可）・アーカイブ化・Hugging Face へのアップロードを行います。
 
 ```bash
 # 主要法令の構築と Hugging Face への公開

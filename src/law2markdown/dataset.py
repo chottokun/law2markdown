@@ -12,8 +12,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from law2markdown.analyzer.reference import normalize_num_parts
 
 try:
     import yaml
@@ -24,6 +27,10 @@ _YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader) if yaml is not None
 _UNPARSED = object()
 _YAML_RESERVED_LITERALS = frozenset({"null", "~", "true", "false", "yes", "no", "on", "off"})
 _YAML_FORBIDDEN_INLINE_CHARS = frozenset("\"'{}[]#:")
+_LAW_TYPE_ORDER = ("憲法", "法律", "政令", "勅令", "府省令", "規則", "その他")
+_LOC_ARTICLE_RE = re.compile(
+    r"第([〇零一二三四五六七八九十百千万\d]+)条((?:の[〇零一二三四五六七八九十百千万\d]+)*)"
+)
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +69,7 @@ class LawArticleRecord:
     defined_terms: list[str]
     child_anchors_json: str
     external_references: list[str] = None  # type: ignore[assignment]
+    yomikae_rules_json: str = "[]"
 
     def __post_init__(self) -> None:
         if self.external_references is None:
@@ -256,6 +264,7 @@ def parse_frontmatter(content: str) -> tuple[dict[str, Any], str]:
 def collect_article_records(kb_dir: Path) -> list[LawArticleRecord]:
     """生成済ナレッジベースから条文データを収集する."""
     records: list[LawArticleRecord] = []
+    yomikae_by_law: dict[Path, dict[str, list[dict[str, Any]]]] = {}
 
     for dirpath, dirnames, filenames in os.walk(kb_dir):
         dirnames.sort()
@@ -263,6 +272,29 @@ def collect_article_records(kb_dir: Path) -> list[LawArticleRecord]:
             continue
         dirnames.clear()
         art_dir = Path(dirpath)
+        law_dir = art_dir.parent
+
+        yomikae_map = yomikae_by_law.get(law_dir)
+        if yomikae_map is None:
+            yomikae_map = {}
+            yomikae_file = law_dir / "yomikae.json"
+            if yomikae_file.exists():
+                try:
+                    raw_yom = json.loads(yomikae_file.read_text(encoding="utf-8"))
+                    rules_list = (
+                        raw_yom.get("rules", [])
+                        if isinstance(raw_yom, dict)
+                        else (raw_yom if isinstance(raw_yom, list) else [])
+                    )
+                    for rule in rules_list:
+                        if isinstance(rule, dict):
+                            src_id = str(rule.get("source_article_id", ""))
+                            if src_id:
+                                yomikae_map.setdefault(src_id, []).append(rule)
+                except Exception:
+                    yomikae_map = {}
+            yomikae_by_law[law_dir] = yomikae_map
+
         for fname in sorted(filenames):
             if not fname.endswith(".md") or fname == "index.md":
                 continue
@@ -277,6 +309,10 @@ def collect_article_records(kb_dir: Path) -> list[LawArticleRecord]:
             child_anchors = meta.get("child_anchors", [])
             child_anchors_json = (
                 json.dumps(child_anchors, ensure_ascii=False) if child_anchors else "[]"
+            )
+            art_yomikae = yomikae_map.get(article_file.stem, [])
+            yomikae_rules_json = (
+                json.dumps(art_yomikae, ensure_ascii=False) if art_yomikae else "[]"
             )
 
             records.append(
@@ -293,6 +329,7 @@ def collect_article_records(kb_dir: Path) -> list[LawArticleRecord]:
                     defined_terms=meta.get("defined_terms", []),
                     child_anchors_json=child_anchors_json,
                     external_references=meta.get("external_references", []),
+                    yomikae_rules_json=yomikae_rules_json,
                 )
             )
     return records
@@ -319,6 +356,7 @@ def export_articles_parquet(records: list[LawArticleRecord], output_parquet_path
         "external_references": [r.external_references for r in records],
         "defined_terms": [r.defined_terms for r in records],
         "child_anchors_json": [r.child_anchors_json for r in records],
+        "yomikae_rules_json": [r.yomikae_rules_json for r in records],
     }
 
     schema = pa.schema(
@@ -335,6 +373,7 @@ def export_articles_parquet(records: list[LawArticleRecord], output_parquet_path
             ("external_references", pa.list_(pa.string())),
             ("defined_terms", pa.list_(pa.string())),
             ("child_anchors_json", pa.string()),
+            ("yomikae_rules_json", pa.string()),
         ]
     )
 
@@ -351,14 +390,32 @@ def _extract_era(law_num: str) -> str:
     return "その他"
 
 
+def _classify_law_type(law_num: str) -> str:
+    if "憲法" in law_num:
+        return "憲法"
+    if "法律" in law_num:
+        return "法律"
+    if "政令" in law_num:
+        return "政令"
+    if "勅令" in law_num:
+        return "勅令"
+    if any(token in law_num for token in ("府省令", "省令", "府令", "庁令")):
+        return "府省令"
+    if "規則" in law_num:
+        return "規則"
+    return "その他"
+
+
 def export_summary_json(records: list[LawArticleRecord], output_json_path: Path) -> Path:
     """Web ビューワーおよびアナリティクス初期表示用の軽量事前集計 JSON を出力する."""
     by_law_id: dict[str, dict[str, Any]] = {}
     total_outbound_edges = 0
+    total_external_edges = 0
     total_defined_terms = 0
 
     for rec in records:
         total_outbound_edges += len(rec.outbound_references)
+        total_external_edges += len(rec.external_references)
         total_defined_terms += len(rec.defined_terms)
         entry = by_law_id.get(rec.law_id)
         if entry is None:
@@ -387,8 +444,10 @@ def export_summary_json(records: list[LawArticleRecord], output_json_path: Path)
     )
 
     unique_by_base: dict[str, dict[str, Any]] = {}
+    base_key_by_law_id: dict[str, str] = {}
     for v in by_law_id.values():
         base_key = v["law_id"].split("_")[0].strip() or v["law_num"] or v["law_title"]
+        base_key_by_law_id[v["law_id"]] = base_key
         existing = unique_by_base.get(base_key)
         if existing is None or v["law_id"] < existing["law_id"]:
             unique_by_base[base_key] = v
@@ -397,11 +456,18 @@ def export_summary_json(records: list[LawArticleRecord], output_json_path: Path)
         unique_by_base.values(),
         key=lambda x: (-x["article_count"], x["law_title"]),
     )
+    primary_by_id: dict[str, dict[str, Any]] = {v["law_id"]: v for v in unique_laws}
+    base_key_to_primary: dict[str, str] = {k: v["law_id"] for k, v in unique_by_base.items()}
+    law_id_to_primary: dict[str, str] = {
+        lid: base_key_to_primary[bkey] for lid, bkey in base_key_by_law_id.items()
+    }
 
     era_order = ["明治", "大正", "昭和", "平成", "令和", "その他"]
     era_counts = {era: 0 for era in era_order}
+    type_counts = {t: 0 for t in _LAW_TYPE_ORDER}
     for law in unique_laws:
         era_counts[_extract_era(law["law_num"])] += 1
+        type_counts[_classify_law_type(law["law_num"])] += 1
 
     top_laws_by_articles = [
         {
@@ -434,6 +500,100 @@ def export_summary_json(records: list[LawArticleRecord], output_json_path: Path)
         if len(top_laws_by_terms) >= 10:
             break
 
+    # Cross-law macro graph aggregation (per base law primary ID)
+    edge_weights: dict[tuple[str, str], int] = {}
+    in_weights: dict[str, int] = {}
+    out_weights: dict[str, int] = {}
+    for rec in records:
+        if not rec.external_references:
+            continue
+        src_primary = law_id_to_primary.get(rec.law_id)
+        if not src_primary:
+            continue
+        for ref in rec.external_references:
+            target_raw = ref.split("#", 1)[0].strip()
+            if not target_raw:
+                continue
+            tgt_primary = law_id_to_primary.get(target_raw) or base_key_to_primary.get(
+                target_raw.split("_")[0].strip()
+            )
+            if not tgt_primary or src_primary == tgt_primary:
+                continue
+            pair = (src_primary, tgt_primary)
+            edge_weights[pair] = edge_weights.get(pair, 0) + 1
+            in_weights[tgt_primary] = in_weights.get(tgt_primary, 0) + 1
+            out_weights[src_primary] = out_weights.get(src_primary, 0) + 1
+
+    top_ext_inbound = [
+        {
+            "law_id": pid,
+            "law_title": primary_by_id[pid]["law_title"],
+            "count": cnt,
+        }
+        for pid, cnt in sorted(in_weights.items(), key=lambda x: (-x[1], x[0]))[:15]
+        if cnt > 0
+    ]
+    top_ext_outbound = [
+        {
+            "law_id": pid,
+            "law_title": primary_by_id[pid]["law_title"],
+            "count": cnt,
+        }
+        for pid, cnt in sorted(out_weights.items(), key=lambda x: (-x[1], x[0]))[:15]
+        if cnt > 0
+    ]
+
+    selected_ids: list[str] = []
+    selected_set: set[str] = set()
+    for core_base in CORE_LAWS:
+        pid = base_key_to_primary.get(core_base)
+        if pid and pid not in selected_set and len(selected_ids) < 200:
+            selected_set.add(pid)
+            selected_ids.append(pid)
+
+    ranked_by_deg = sorted(
+        (pid for pid in primary_by_id if in_weights.get(pid, 0) + out_weights.get(pid, 0) > 0),
+        key=lambda pid: (
+            -(in_weights.get(pid, 0) + out_weights.get(pid, 0)),
+            -primary_by_id[pid]["article_count"],
+            pid,
+        ),
+    )
+    for pid in ranked_by_deg:
+        if len(selected_ids) >= 200:
+            break
+        if pid not in selected_set:
+            selected_set.add(pid)
+            selected_ids.append(pid)
+
+    macro_nodes = [
+        {
+            "law_id": pid,
+            "law_title": primary_by_id[pid]["law_title"],
+            "law_num": primary_by_id[pid]["law_num"],
+            "law_type": _classify_law_type(primary_by_id[pid]["law_num"]),
+            "article_count": primary_by_id[pid]["article_count"],
+            "in_weight": in_weights.get(pid, 0),
+            "out_weight": out_weights.get(pid, 0),
+        }
+        for pid in sorted(
+            selected_ids,
+            key=lambda p: (
+                -(in_weights.get(p, 0) + out_weights.get(p, 0)),
+                -primary_by_id[p]["article_count"],
+                p,
+            ),
+        )
+    ]
+    macro_edges = [
+        {"source": src, "target": tgt, "weight": weight}
+        for (src, tgt), weight in sorted(
+            edge_weights.items(),
+            key=lambda x: (-x[1], x[0][0], x[0][1]),
+        )
+        if src in selected_set and tgt in selected_set
+    ][:1500]
+
     payload = {
         "catalog": catalog,
         "analytics": {
@@ -441,11 +601,82 @@ def export_summary_json(records: list[LawArticleRecord], output_json_path: Path)
             "totalLaws": len(unique_laws),
             "totalLawVersions": len(catalog),
             "totalOutboundEdges": total_outbound_edges,
+            "totalExternalEdges": total_external_edges,
             "totalDefinedTerms": total_defined_terms,
             "eraDistribution": [{"era": era, "count": era_counts[era]} for era in era_order],
+            "lawTypeDistribution": [
+                {"lawType": t, "count": type_counts[t]} for t in _LAW_TYPE_ORDER
+            ],
             "topLawsByArticles": top_laws_by_articles,
             "topLawsByTerms": top_laws_by_terms,
+            "topLawsByExternalInbound": top_ext_inbound,
+            "topLawsByExternalOutbound": top_ext_outbound,
         },
+        "macroGraph": {
+            "nodes": macro_nodes,
+            "edges": macro_edges,
+        },
+    }
+
+    output_json_path.parent.mkdir(parents=True, exist_ok=True)
+    output_json_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    return output_json_path
+
+
+def export_integrity_summary_json(
+    report: Any,
+    output_json_path: Path,
+    max_issues_per_category: int = 200,
+) -> Path:
+    """Web Explorer 向けの軽量な原本整合性監査サマリー JSON を出力する."""
+    by_law: dict[str, dict[str, Any]] = {}
+    cat_kept: dict[str, int] = {}
+    compact_issues: list[dict[str, Any]] = []
+
+    for iss in getattr(report, "issues", []):
+        law_entry = by_law.get(iss.law_id)
+        if law_entry is None:
+            law_entry = {
+                "law_id": iss.law_id,
+                "law_title": iss.law_title,
+                "total": 0,
+                "by_category": {},
+            }
+            by_law[iss.law_id] = law_entry
+        law_entry["total"] += 1
+        by_cat = law_entry["by_category"]
+        by_cat[iss.category] = by_cat.get(iss.category, 0) + 1
+
+        if cat_kept.get(iss.category, 0) < max_issues_per_category:
+            cat_kept[iss.category] = cat_kept.get(iss.category, 0) + 1
+            loc = getattr(iss, "location", "") or ""
+            m_art = _LOC_ARTICLE_RE.search(loc)
+            article_num = normalize_num_parts(m_art.group(1), m_art.group(2)) if m_art else ""
+            compact_issues.append(
+                {
+                    "category": iss.category,
+                    "severity": iss.severity,
+                    "law_id": iss.law_id,
+                    "law_title": iss.law_title,
+                    "location": loc,
+                    "article_num": article_num,
+                    "message": iss.message,
+                    "evidence": getattr(iss, "evidence", "") or "",
+                }
+            )
+
+    top_laws = sorted(by_law.values(), key=lambda x: (-x["total"], x["law_id"]))[:50]
+    counts_by_category = (
+        report.counts_by_category() if hasattr(report, "counts_by_category") else {}
+    )
+    payload = {
+        "generated_at": datetime.now(UTC).isoformat(),
+        "laws_checked": int(getattr(report, "laws_checked", 0)),
+        "articles_checked": int(getattr(report, "articles_checked", 0)),
+        "total_issues": len(getattr(report, "issues", [])),
+        "counts_by_category": counts_by_category,
+        "top_laws": top_laws,
+        "issues": compact_issues,
     }
 
     output_json_path.parent.mkdir(parents=True, exist_ok=True)
@@ -534,8 +765,10 @@ size_categories:
 | `content` | string | 条文 Markdown 本文 (アンカー `<a id="...">` 埋込) |
 | `outbound_references` | list[string] | 当該条文が参照している他条文リスト |
 | `inbound_references` | list[string] | 当該条文を参照している他条文リスト |
+| `external_references` | list[string] | 当該条文が参照している他法令・条文リスト |
 | `defined_terms` | list[string] | 当該条文で定義された法定用語リスト |
 | `child_anchors_json` | string | 項・号の文字オフセット (start_offset, end_offset) |
+| `yomikae_rules_json` | string | 当該条文で規定された読替え・準用ルール JSON |
 
 ## 使い方 (How to Use)
 

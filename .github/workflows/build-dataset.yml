@@ -114,5 +114,7 @@ jobs:
           files: |
             output/laws-markdown.tar.gz
             output/laws_articles.parquet
+            output/laws_summary.json
+            output/laws_integrity.json
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

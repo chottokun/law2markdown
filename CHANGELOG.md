@@ -9,6 +9,8 @@
 - **読替え・準用の構造化 & 仮想展開（Phase 3）**: 文中読替えおよび `rowspan` 対応 3 列読替え表を抽出し、`yomikae.json` 出力・`law2md query resolve-yomikae`・MCP ツール `resolve_yomikae` を追加 (`analyzer/yomikae.py`, `mcp_server.py`)。
 - **法令原本整合性チェッカー（Phase 4）**: 参照先不在・削除条文参照・読替え字句不一致・番号重複/逆転・括弧不対応・旧題名引用を検出する `analyzer/integrity.py` および `law2md audit` / `--integrity-report` を追加。
 - **Web Explorer 他法令参照ナビゲーション**: `ViewerTab` / `GraphTab` で `external_references` チップ表示・他法令ジャンプに対応し、`DESCRIBE laws_articles` による旧 Parquet スキーマ後方互換フォールバックを実装 (`web/src/`)。
+- **Web Explorer 表現力拡張（A1–A3 / B4–B6）**: 条文リーダー拡張（アンカーバー、法定用語ハイライト＆ポップオーバー、リンクインターセプト、クイックプレビュー、読替え `yomikae_rules_json` 仮想展開＆行/インライン Diff）、グラフの他法令 1-hop エゴ＆法令間マクロマップ、アナリティクスの法令種別ドーナツ/他法令被参照チャート・SQL 結果ドリルダウン＆チャート切替、および原本監査 `AuditTab`（`laws_integrity.json` 読込・ローカル JSON アップロード対応）を実装 (`web/src/`)。
+- **データセットエクスポート拡張**: `laws_articles.parquet` に `yomikae_rules_json` カラム、`laws_summary.json` に `macroGraph` / `lawTypeDistribution` / 外部参照ランキングを追加し、`dataset build` で軽量監査サマリー `laws_integrity.json` を生成（`--skip-audit` でスキップ可能）(`dataset.py`, `cli.py`, `build-dataset.yml`)。
 
 ### Performance (高速化)
 - **全法令規模（10,315 法令 / 487,983 条文）の変換・データセット構築・監査を最適化**: Pass 1 軽量 XML サマリーパーサ (`parse_law_summary_from_xml`)、3 文字接尾辞長バケット化＆Trie 正規表現 (`corpus_index.py`)、構文解析・YAML Frontmatter 高速パーサ＆`os.walk` 走査 (`dataset.py`)、大規模 ZIP 向け POSIX `fork` 並列実行 (`converter.py`, `integrity.py`) により全法令完走を実現。

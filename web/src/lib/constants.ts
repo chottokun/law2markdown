@@ -3,6 +3,7 @@ export const HF_DATASET_URL = `https://huggingface.co/datasets/${HF_DATASET_ID}`
 export const GITHUB_REPO_URL = 'https://github.com/chottokun/law2markdown';
 export const PARQUET_URL = `https://huggingface.co/datasets/${HF_DATASET_ID}/resolve/main/laws_articles.parquet`;
 export const SUMMARY_JSON_URL = `https://huggingface.co/datasets/${HF_DATASET_ID}/resolve/main/laws_summary.json`;
+export const INTEGRITY_JSON_URL = `https://huggingface.co/datasets/${HF_DATASET_ID}/resolve/main/laws_integrity.json`;
 export const PARQUET_VIRTUAL_NAME = 'laws_articles.parquet';
 
 export interface CoreLawEntry {
@@ -111,6 +112,36 @@ LIMIT 20`,
 FROM laws_articles
 WHERE LEN(defined_terms) > 0
 ORDER BY term_count DESC
+LIMIT 20`,
+  },
+  {
+    id: 'multi-version-laws',
+    label: '複数バージョン収録法令 Top 15',
+    description: '現行版・未施行改正版など複数版が収録されている法令一覧',
+    sql: `SELECT
+  split_part(law_id, '_', 1) AS base_law_id,
+  MIN(law_title) AS law_title,
+  COUNT(DISTINCT law_id) AS version_count,
+  MIN(law_id) AS primary_law_id
+FROM laws_articles
+GROUP BY split_part(law_id, '_', 1)
+HAVING COUNT(DISTINCT law_id) > 1
+ORDER BY version_count DESC, law_title ASC
+LIMIT 15`,
+  },
+  {
+    id: 'cross-law-refs',
+    label: '他法令参照数 Top 20 条文',
+    description: '他法令を多く参照している条文（※新Parquetスキーマ対応後）',
+    sql: `SELECT
+  law_id,
+  law_title,
+  article_num,
+  title,
+  LEN(external_references) AS external_ref_count
+FROM laws_articles
+WHERE LEN(external_references) > 0
+ORDER BY external_ref_count DESC
 LIMIT 20`,
   },
 ];

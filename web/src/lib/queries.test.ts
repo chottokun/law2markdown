@@ -23,8 +23,12 @@ vi.mock('./duckdb', () => ({
 import {
   fetchAnalyticsSummary,
   fetchArticleDetail,
+  fetchExternalInboundReferences,
+  fetchIntegritySummary,
   fetchLawArticles,
   fetchLawCatalog,
+  fetchMacroGraph,
+  parseIntegrityJsonPayload,
   resetQueryCaches,
   searchDefinedTerms,
 } from './queries';
@@ -248,5 +252,133 @@ describe('queries remote summary fast-path and DuckDB fallback', () => {
     expect(prepareMock.mock.calls[1][0]).not.toContain('external_references');
     expect(articles[0].external_references).toEqual([]);
     expect(detail?.external_references).toEqual([]);
+    expect(detail?.yomikae_rules_json).toBe('[]');
+  });
+
+  it('selects yomikae_rules_json when DESCRIBE reports it and queries external inbound refs accurately', async () => {
+    queryMock.mockResolvedValueOnce({
+      toArray: () => [
+        { column_name: 'law_id' },
+        { column_name: 'external_references' },
+        { column_name: 'yomikae_rules_json' },
+      ],
+    });
+    const detailQuery = vi.fn(async () => ({
+      toArray: () => [
+        {
+          law_id: '501M60000000030',
+          law_num: '令和元年省令第三十号',
+          law_title: '規則',
+          article_num: '1',
+          hierarchy_path: '規則 > 第一条',
+          title: '規則 第一条',
+          content: '本文',
+          outbound_references: [],
+          inbound_references: [],
+          external_references: [],
+          defined_terms: [],
+          child_anchors_json: '[]',
+          yomikae_rules_json: '[{"before_text":"A","after_text":"B"}]',
+        },
+      ],
+    }));
+    const inboundQuery = vi.fn(async () => ({
+      toArray: () => [
+        // Should match article 1 exactly, while #art_010 is filtered out
+        {
+          law_id: '502AC0000000001',
+          law_title: '関連法',
+          article_num: '3',
+          title: '関連法 第三条',
+          external_references: ['501M60000000030#art_001_第一条'],
+        },
+        {
+          law_id: '502AC0000000002',
+          law_title: '別法',
+          article_num: '4',
+          title: '別法 第四条',
+          external_references: ['501M60000000030#art_010_第十条'],
+        },
+      ],
+    }));
+    prepareMock
+      .mockResolvedValueOnce({ query: detailQuery, close: vi.fn(async () => undefined) })
+      .mockResolvedValueOnce({ query: inboundQuery, close: vi.fn(async () => undefined) });
+
+    const detail = await fetchArticleDetail('501M60000000030', '1');
+    expect(prepareMock.mock.calls[0][0]).toContain('yomikae_rules_json');
+    expect(detail?.yomikae_rules_json).toBe('[{"before_text":"A","after_text":"B"}]');
+
+    const inbound = await fetchExternalInboundReferences('501M60000000030_20260401_999', '1');
+    expect(inbound).toHaveLength(1);
+    expect(inbound[0].law_id).toBe('502AC0000000001');
+  });
+
+  it('loads macroGraph from remote laws_summary.json and normalizes CLI/HF integrity JSON', async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        catalog: [
+          {
+            law_id: 'L1',
+            law_num: '令和元年法律第1号',
+            law_title: '法1',
+            article_count: 10,
+          },
+        ],
+        analytics: {
+          totalArticles: 10,
+          totalLaws: 1,
+          totalLawVersions: 1,
+          totalOutboundEdges: 0,
+          totalDefinedTerms: 0,
+          eraDistribution: [],
+          topLawsByArticles: [],
+          topLawsByTerms: [],
+        },
+        macroGraph: {
+          nodes: [
+            {
+              law_id: 'L1',
+              law_title: '法1',
+              law_num: '令和元年法律第1号',
+              law_type: '法律',
+              article_count: 10,
+              in_weight: 2,
+              out_weight: 1,
+            },
+          ],
+          edges: [],
+        },
+      }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const macro = await fetchMacroGraph();
+    expect(macro?.nodes).toHaveLength(1);
+    expect(macro?.nodes[0].law_id).toBe('L1');
+
+    // Normalize raw CLI audit JSON without top_laws / article_num
+    const normalized = parseIntegrityJsonPayload({
+      laws_checked: 3,
+      articles_checked: 20,
+      issues: [
+        {
+          category: 'missing_ref_target',
+          severity: 'error',
+          law_id: '322AC0000000049',
+          law_title: '労働基準法',
+          location: '第十二条の二 第1項',
+          message: '参照先が存在しません',
+          evidence: '第99条',
+        },
+      ],
+    });
+    expect(normalized?.total_issues).toBe(1);
+    expect(normalized?.issues[0].article_num).toBe('12_2');
+    expect(normalized?.top_laws[0].law_id).toBe('322AC0000000049');
+
+    fetchMock.mockResolvedValueOnce({ ok: false });
+    expect(await fetchIntegritySummary()).toBeNull();
   });
 });

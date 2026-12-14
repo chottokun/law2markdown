@@ -1,4 +1,7 @@
-import type { ArticleSummary } from './types';
+import type { ArticleSummary, ExternalInboundHit, MacroGraphData } from './types';
+
+export type GraphNodeKind = 'focus' | 'local' | 'ext-out' | 'ext-in' | 'macro';
+export type GraphEdgeKind = 'local' | 'ext-out' | 'ext-in' | 'macro';
 
 export interface GraphNodeElement {
   data: {
@@ -10,6 +13,10 @@ export interface GraphNodeElement {
     outDegree: number;
     size: number;
     definedTermCount: number;
+    kind?: GraphNodeKind;
+    lawType?: string;
+    targetLawId?: string;
+    targetArticleNum?: string | null;
   };
 }
 
@@ -18,6 +25,8 @@ export interface GraphEdgeElement {
     id: string;
     source: string;
     target: string;
+    kind?: GraphEdgeKind;
+    weight?: number;
   };
 }
 
@@ -204,6 +213,237 @@ export function buildLawGraphElements(
       totalNodeCount,
       edgeCount: edges.length,
       topHub,
+    },
+  };
+}
+
+/**
+ * 選択された 1 条文を中心に、同一法令内リンク＋他法令 1-hop 参照／被参照（external_references）のエゴグラフを構築する。
+ */
+export function buildCrossLawEgoElements(
+  focusedArticle: ArticleSummary,
+  currentLawId: string,
+  currentLawTitle: string,
+  localArticles: ArticleSummary[],
+  externalInbound: ExternalInboundHit[],
+  lawTitleMap: ReadonlyMap<string, string>,
+): LawGraphResult {
+  const nodes: GraphNodeElement[] = [];
+  const edges: GraphEdgeElement[] = [];
+  const seenNodes = new Set<string>();
+  const seenEdges = new Set<string>();
+  const localByNum = new Map(localArticles.map((a) => [a.article_num, a]));
+
+  const centerId = focusedArticle.article_num;
+  seenNodes.add(centerId);
+  nodes.push({
+    data: {
+      id: centerId,
+      label: `${currentLawTitle} ${formatShortArticleLabel(centerId)}`,
+      title: focusedArticle.title,
+      hierarchy_path: focusedArticle.hierarchy_path,
+      inDegree: focusedArticle.inbound_references.length + externalInbound.length,
+      outDegree:
+        focusedArticle.outbound_references.length +
+        (focusedArticle.external_references?.length ?? 0),
+      size: 46,
+      definedTermCount: focusedArticle.defined_terms.length,
+      kind: 'focus',
+      targetLawId: currentLawId,
+      targetArticleNum: centerId,
+    },
+  });
+
+  const addLocalNeighbor = (targetNum: string, direction: 'out' | 'in') => {
+    if (!targetNum || targetNum === centerId) return;
+    const neighbor = localByNum.get(targetNum);
+    if (!neighbor) return;
+    if (!seenNodes.has(targetNum)) {
+      seenNodes.add(targetNum);
+      nodes.push({
+        data: {
+          id: targetNum,
+          label: formatShortArticleLabel(targetNum),
+          title: neighbor.title,
+          hierarchy_path: neighbor.hierarchy_path,
+          inDegree: neighbor.inbound_references.length,
+          outDegree: neighbor.outbound_references.length,
+          size: 28,
+          definedTermCount: neighbor.defined_terms.length,
+          kind: 'local',
+          targetLawId: currentLawId,
+          targetArticleNum: targetNum,
+        },
+      });
+    }
+    const src = direction === 'out' ? centerId : targetNum;
+    const tgt = direction === 'out' ? targetNum : centerId;
+    const eId = `local:${src}->${tgt}`;
+    if (!seenEdges.has(eId)) {
+      seenEdges.add(eId);
+      edges.push({ data: { id: eId, source: src, target: tgt, kind: 'local' } });
+    }
+  };
+
+  for (const ref of focusedArticle.outbound_references.slice(0, 30)) {
+    const t = parseRefArticleKey(ref);
+    if (t) addLocalNeighbor(t, 'out');
+  }
+  for (const ref of focusedArticle.inbound_references.slice(0, 30)) {
+    const t = parseRefArticleKey(ref);
+    if (t) addLocalNeighbor(t, 'in');
+  }
+
+  for (const rawRef of (focusedArticle.external_references ?? []).slice(0, 40)) {
+    const parsed = parseExternalReference(rawRef, lawTitleMap);
+    const nodeId = `ext-out::${parsed.raw}`;
+    if (!seenNodes.has(nodeId)) {
+      seenNodes.add(nodeId);
+      nodes.push({
+        data: {
+          id: nodeId,
+          label: parsed.label,
+          title: parsed.label,
+          hierarchy_path: `他法令参照先 (${parsed.lawId})`,
+          inDegree: 1,
+          outDegree: 0,
+          size: 32,
+          definedTermCount: 0,
+          kind: 'ext-out',
+          targetLawId: parsed.lawId,
+          targetArticleNum: parsed.articleNum,
+        },
+      });
+    }
+    const eId = `ext-out:${centerId}->${nodeId}`;
+    if (!seenEdges.has(eId)) {
+      seenEdges.add(eId);
+      edges.push({ data: { id: eId, source: centerId, target: nodeId, kind: 'ext-out' } });
+    }
+  }
+
+  for (const hit of externalInbound.slice(0, 40)) {
+    const nodeId = `ext-in::${hit.law_id}::${hit.article_num}`;
+    if (!seenNodes.has(nodeId)) {
+      seenNodes.add(nodeId);
+      const label = `${hit.law_title} ${formatShortArticleLabel(hit.article_num)}`;
+      nodes.push({
+        data: {
+          id: nodeId,
+          label,
+          title: hit.title || label,
+          hierarchy_path: `他法令被参照元 (${hit.law_id})`,
+          inDegree: 0,
+          outDegree: 1,
+          size: 30,
+          definedTermCount: 0,
+          kind: 'ext-in',
+          targetLawId: hit.law_id,
+          targetArticleNum: hit.article_num,
+        },
+      });
+    }
+    const eId = `ext-in:${nodeId}->${centerId}`;
+    if (!seenEdges.has(eId)) {
+      seenEdges.add(eId);
+      edges.push({ data: { id: eId, source: nodeId, target: centerId, kind: 'ext-in' } });
+    }
+  }
+
+  return {
+    nodes,
+    edges,
+    stats: {
+      nodeCount: nodes.length,
+      totalNodeCount: nodes.length,
+      edgeCount: edges.length,
+      topHub: null,
+    },
+  };
+}
+
+/**
+ * 法令単位の相互参照集計グラフ（MacroGraphData）から Cytoscape 要素を構築する。
+ */
+export function buildMacroGraphElements(
+  macro: MacroGraphData,
+  focusLawId: string | null,
+): LawGraphResult {
+  const nodeById = new Map(macro.nodes.map((n) => [n.law_id, n]));
+  let centerNode = focusLawId ? nodeById.get(focusLawId) : undefined;
+  if (!centerNode && focusLawId) {
+    const focusBase = focusLawId.split('_')[0];
+    centerNode = macro.nodes.find((n) => n.law_id.split('_')[0] === focusBase);
+  }
+
+  const keptIds = new Set<string>();
+  if (centerNode) {
+    keptIds.add(centerNode.law_id);
+    const incident = macro.edges
+      .filter((e) => e.source === centerNode!.law_id || e.target === centerNode!.law_id)
+      .sort((a, b) => b.weight - a.weight);
+    for (const edge of incident) {
+      if (keptIds.size >= 56) break;
+      const other = edge.source === centerNode.law_id ? edge.target : edge.source;
+      if (nodeById.has(other)) keptIds.add(other);
+    }
+  } else {
+    for (const n of macro.nodes.slice(0, 70)) {
+      keptIds.add(n.law_id);
+    }
+  }
+
+  const nodes: GraphNodeElement[] = [];
+  for (const n of macro.nodes) {
+    if (!keptIds.has(n.law_id)) continue;
+    const totalDeg = n.in_weight + n.out_weight;
+    const size = Math.min(62, 22 + Math.round(Math.sqrt(totalDeg) * 3.5));
+    nodes.push({
+      data: {
+        id: n.law_id,
+        label: n.law_title,
+        title: `${n.law_title}（${n.law_num}）`,
+        hierarchy_path: `${n.law_type} / ${n.article_count} 条`,
+        inDegree: n.in_weight,
+        outDegree: n.out_weight,
+        size,
+        definedTermCount: n.article_count,
+        kind: centerNode && n.law_id === centerNode.law_id ? 'focus' : 'macro',
+        lawType: n.law_type,
+        targetLawId: n.law_id,
+        targetArticleNum: null,
+      },
+    });
+  }
+
+  const edges: GraphEdgeElement[] = macro.edges
+    .filter((e) => keptIds.has(e.source) && keptIds.has(e.target) && e.source !== e.target)
+    .slice(0, 350)
+    .map((e) => ({
+      data: {
+        id: `macro:${e.source}=>${e.target}`,
+        source: e.source,
+        target: e.target,
+        kind: 'macro',
+        weight: e.weight,
+      },
+    }));
+
+  const topNode = macro.nodes[0];
+  return {
+    nodes,
+    edges,
+    stats: {
+      nodeCount: nodes.length,
+      totalNodeCount: macro.nodes.length,
+      edgeCount: edges.length,
+      topHub: topNode
+        ? {
+            article_num: topNode.law_id,
+            title: topNode.law_title,
+            inDegree: topNode.in_weight,
+          }
+        : null,
     },
   };
 }

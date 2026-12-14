@@ -143,6 +143,11 @@ def main() -> int:
         "--token", default="", help="Hugging Face トークン (未指定時は HF_TOKEN 環境変数)"
     )
     ds_build.add_argument("--max-laws", type=int, default=None, help="最大処理法令数 (テスト用)")
+    ds_build.add_argument(
+        "--skip-audit",
+        action="store_true",
+        help="原本整合性サマリー JSON (laws_integrity.json) の生成をスキップ",
+    )
 
     args = parser.parse_args()
 
@@ -236,6 +241,7 @@ def main() -> int:
                 create_markdown_tar_zst,
                 download_law_xml,
                 export_articles_parquet,
+                export_integrity_summary_json,
                 export_summary_json,
                 generate_dataset_card,
                 upload_to_huggingface,
@@ -247,6 +253,7 @@ def main() -> int:
                 raw_xml_dir.mkdir(parents=True, exist_ok=True)
 
                 law_count = 0
+                audit_report = None
                 if args.scope == "all":
                     from law2markdown.dataset import download_all_laws_bulk_zip
 
@@ -257,12 +264,18 @@ def main() -> int:
                     converted_paths = convert_law_zip_file(str(raw_zip), str(kb_path))
                     law_count = len(converted_paths)
                     print(f"✅ 全法令変換完了: {law_count} 件の法令を出力しました")
+                    if not args.skip_audit:
+                        from law2markdown.analyzer.integrity import audit_zip_file
+
+                        print("🔍 全法令の原本整合性監査を実行中...")
+                        audit_report = audit_zip_file(raw_zip)
                 else:
                     laws_to_process = list(CORE_LAWS.items())
                     if args.max_laws:
                         laws_to_process = laws_to_process[: args.max_laws]
 
                     print(f"📦 データセット構築開始: {len(laws_to_process)} 件の法令を対象")
+                    downloaded_xmls: list[tuple[Path, str]] = []
                     for i, (law_id, law_name) in enumerate(laws_to_process, 1):
                         print(
                             f"[{i}/{len(laws_to_process)}] ダウンロード & 変換中: "
@@ -271,7 +284,20 @@ def main() -> int:
                         xml_file = raw_xml_dir / f"{law_id}.xml"
                         download_law_xml(law_id, xml_file)
                         convert_law_xml_file(str(xml_file), str(kb_path), law_id=law_id)
+                        downloaded_xmls.append((xml_file, law_id))
                     law_count = len(laws_to_process)
+                    if not args.skip_audit:
+                        from law2markdown.analyzer.integrity import (
+                            IntegrityReport,
+                            audit_xml_file,
+                        )
+
+                        audit_report = IntegrityReport()
+                        for xml_file, _ in downloaded_xmls:
+                            rep = audit_xml_file(xml_file)
+                            audit_report.laws_checked += rep.laws_checked
+                            audit_report.articles_checked += rep.articles_checked
+                            audit_report.issues.extend(rep.issues)
 
                 print("📊 条文レコードの集約と Parquet 出力中...")
                 records = collect_article_records(kb_path)
@@ -281,6 +307,17 @@ def main() -> int:
                 )
                 print(f"✅ Parquet 作成完了: {parquet_path} ({len(records)} 条文)")
                 print(f"✅ サマリ JSON 作成完了: {summary_path}")
+
+                integrity_path: Path | None = None
+                if audit_report is not None:
+                    integrity_path = export_integrity_summary_json(
+                        audit_report,
+                        parquet_path.with_name("laws_integrity.json"),
+                    )
+                    print(
+                        f"✅ 原本整合性サマリー JSON 作成完了: {integrity_path} "
+                        f"({len(audit_report.issues)} 件)"
+                    )
 
                 print("🗜️ Markdown アーカイブの圧縮中...")
                 archive_path = create_markdown_tar_zst(kb_path, Path(args.archive_out))
@@ -301,6 +338,8 @@ def main() -> int:
                         parquet_path.name: parquet_path,
                         summary_path.name: summary_path,
                     }
+                    if integrity_path is not None and integrity_path.exists():
+                        files_to_upload[integrity_path.name] = integrity_path
                     upload_to_huggingface(
                         repo_id=args.repo_id,
                         token=hf_token,

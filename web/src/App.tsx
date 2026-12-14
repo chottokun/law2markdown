@@ -6,9 +6,11 @@ import {
   GitCompare,
   Network,
   Scale,
+  ShieldAlert,
 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { AnalyticsTab } from './components/AnalyticsTab';
+import { AuditTab } from './components/AuditTab';
 import { DiffTab } from './components/DiffTab';
 import { GlossaryTab } from './components/GlossaryTab';
 import { GraphTab } from './components/GraphTab';
@@ -24,6 +26,7 @@ function parseHashState(): { tab: TabId; lawId: string | null; articleNum: strin
     pathPart === 'graph' ||
     pathPart === 'diff' ||
     pathPart === 'glossary' ||
+    pathPart === 'audit' ||
     pathPart === 'analytics' ||
     pathPart === 'viewer'
       ? pathPart
@@ -178,6 +181,14 @@ export function App() {
           </button>
           <button
             type="button"
+            className={`tab-btn ${activeTab === 'audit' ? 'active' : ''}`}
+            onClick={() => setActiveTab('audit')}
+          >
+            <ShieldAlert size={15} />
+            原本監査
+          </button>
+          <button
+            type="button"
             className={`tab-btn ${activeTab === 'analytics' ? 'active' : ''}`}
             onClick={() => setActiveTab('analytics')}
           >
@@ -259,8 +270,19 @@ export function App() {
             {activeTab === 'glossary' && (
               <GlossaryTab onOpenInViewer={handleOpenInViewer} onNotify={notify} />
             )}
+            {activeTab === 'audit' && (
+              <AuditTab
+                catalog={catalog}
+                onOpenInViewer={handleOpenInViewer}
+                onNotify={notify}
+              />
+            )}
             {activeTab === 'analytics' && (
-              <AnalyticsTab onOpenLawInViewer={handleOpenInViewer} onNotify={notify} />
+              <AnalyticsTab
+                catalog={catalog}
+                onOpenLawInViewer={handleOpenInViewer}
+                onNotify={notify}
+              />
             )}
           </>
         )}

@@ -9,6 +9,8 @@
 * **Performance & Security**: `filelock` を `4.5.3` へ更新 (`uv audit` 0 件)。さらに e-Gov 全法令アーカイブ（10,315 XML）ベンチマークに向けて、Pass 1 軽量 XML 抽出 (`parse_law_summary_from_xml`)・3 文字接尾辞インデックス＆Trie 正規表現・ZIP `fork` 並列実行・`dataset.py` Frontmatter 高速パーサ＆`os.walk` 走査を実装。
 * **Verification (10,315-Law Full Corpus)**: 全法令 ZIP 変換（`10,315` 法令、`440.35s`）、全リンク検証（`555,338` ファイル / `4,623,726` リンク中リンク切れ `0` 件、`yomikae.json` `3,954` 件 / `272,375` ルール、`definitions.md` `8,368` 件）、Parquet 生成（`487,983` 条文行、`external_references` あり `194,666` 行 / `594,554` エッジ、`183.6 MB`、`209.21s`）、原本整合性監査（`10,315` 法令・`487,983` 条文・`349.46s`、例外 0 件）を完走。
 * **Update**: Web Explorer (`web/src/`) にて `external_references` のチップ表示・他法令ジャンプ（`DESCRIBE laws_articles` による旧 Parquet スキーマ自動フォールバック付き）を実装。
+* **Update**: データセット出力 (`dataset.py`, `cli.py`, `.github/workflows/build-dataset.yml`) を拡張し、`laws_articles.parquet` へ `yomikae_rules_json` カラム、`laws_summary.json` へ `macroGraph` / `lawTypeDistribution` / 外部参照統計を追加、さらに Web Explorer 向け軽量監査 JSON `laws_integrity.json` の出力と `--skip-audit` オプションを実装。
+* **Update**: Web Explorer (`web/src/`) を 6 タブ構成へ拡張（インタラクティブ条文リーダー＆読替え仮想展開 Diff、`GraphTab` の他法令 1-hop エゴ＆法令間マクロマップ、`AnalyticsTab` の種別ドーナツ/外部被参照チャート＆SQL ドリルダウン、新規 `AuditTab`）。
 * **Update**: アーキテクチャ文書 (`docs/architecture/pipeline.md`)、インフラ文書 (`docs/infrastructure/cli_and_env.md`)、`README.md`、`CHANGELOG.md` を最新実装に同期。
 
 ## 2026-11-20
