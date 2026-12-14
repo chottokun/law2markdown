@@ -3,15 +3,33 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  Eye,
+  GitCompare,
+  Highlighter,
+  ListTree,
   Network,
   Search,
+  X,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { CORE_LAWS } from '../lib/constants';
+import { computeLineDiff } from '../lib/diffUtils';
 import { parseExternalReference, parseRefArticleKey } from '../lib/graphBuilder';
 import { buildHierarchyTree, type HierarchyNode } from '../lib/hierarchyTree';
 import { fetchArticleDetail, fetchLawArticles, searchArticles } from '../lib/queries';
+import {
+  annotateDefinedTermsHtml,
+  parseChildAnchors,
+  parseMarkdownArticleHref,
+} from '../lib/readerEnhancer';
 import { renderSafeMarkdown, stripHtmlTags } from '../lib/sanitize';
+import {
+  applyYomikaeRules,
+  groupYomikaeRulesByTarget,
+  parseYomikaeRules,
+  type YomikaeApplyResult,
+  type YomikaeTargetGroup,
+} from '../lib/yomikaeUtils';
 import type {
   ArticleDetail,
   ArticleSummary,
@@ -110,6 +128,32 @@ export function ViewerTab({
   const [searching, setSearching] = useState(false);
 
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set(['本則']));
+  const [highlightTerms, setHighlightTerms] = useState(true);
+  const [pendingAnchorId, setPendingAnchorId] = useState<string | null>(null);
+  const readerBodyRef = useRef<HTMLDivElement | null>(null);
+  const previewCacheRef = useRef<Map<string, ArticleDetail | null>>(new Map());
+  const [previewState, setPreviewState] = useState<{
+    loading: boolean;
+    header: string;
+    subtitle: string;
+    snippet: string;
+    lawId: string;
+    articleNum: string;
+    error?: string;
+  } | null>(null);
+  const [selectedYomikaeKey, setSelectedYomikaeKey] = useState<string | null>(null);
+  const [yomikaeResults, setYomikaeResults] = useState<
+    Record<
+      string,
+      {
+        loading: boolean;
+        targetDetail: ArticleDetail | null;
+        applied: YomikaeApplyResult | null;
+        viewMode: 'inline' | 'lines';
+        error?: string;
+      }
+    >
+  >({});
 
   const filteredLaws = useMemo(() => {
     const q = lawFilter.trim().toLowerCase();
@@ -144,6 +188,32 @@ export function ViewerTab({
   const articleNumSet = useMemo(
     () => new Set(articles.map((a) => a.article_num)),
     [articles],
+  );
+
+  const lawDefinedTermMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const art of articles) {
+      for (const term of art.defined_terms) {
+        if (term && !map.has(term)) {
+          map.set(term, art.article_num);
+        }
+      }
+    }
+    return map;
+  }, [articles]);
+
+  const childAnchors = useMemo(
+    () => parseChildAnchors(detail?.child_anchors_json),
+    [detail?.child_anchors_json],
+  );
+
+  const yomikaeGroups = useMemo(
+    () =>
+      groupYomikaeRulesByTarget(
+        parseYomikaeRules(detail?.yomikae_rules_json),
+        detail?.law_id ?? selectedLawId ?? '',
+      ),
+    [detail?.yomikae_rules_json, detail?.law_id, selectedLawId],
   );
 
   // 法令切替時に条文メタデータ一覧を取得
@@ -189,6 +259,8 @@ export function ViewerTab({
 
   // 選択中条文の本文を取得
   useEffect(() => {
+    setPreviewState(null);
+    setYomikaeResults({});
     if (!selectedLawId || !selectedArticleNum) {
       setDetail(null);
       return;
@@ -213,6 +285,10 @@ export function ViewerTab({
     };
   }, [selectedLawId, selectedArticleNum]);
 
+  useEffect(() => {
+    setSelectedYomikaeKey(yomikaeGroups[0]?.key ?? null);
+  }, [yomikaeGroups]);
+
   // 選択条文を含むフォルダを自動展開
   useEffect(() => {
     if (!selectedArticleNum || articles.length === 0) return;
@@ -233,6 +309,152 @@ export function ViewerTab({
       return next;
     });
   }, [selectedArticleNum, articles]);
+
+  const jumpToAnchor = (anchorId: string): boolean => {
+    const root = readerBodyRef.current;
+    if (!root) return false;
+    const targetEl = Array.from(root.querySelectorAll('[id]')).find(
+      (el) => el.getAttribute('id') === anchorId,
+    );
+    if (!targetEl) return false;
+    if (typeof targetEl.scrollIntoView === 'function') {
+      targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+    targetEl.classList.remove('anchor-flash');
+    targetEl.classList.add('anchor-flash');
+    window.setTimeout(() => {
+      targetEl.classList.remove('anchor-flash');
+    }, 1800);
+    return true;
+  };
+
+  useEffect(() => {
+    if (!detail || !pendingAnchorId) return;
+    jumpToAnchor(pendingAnchorId);
+    setPendingAnchorId(null);
+  }, [detail, pendingAnchorId]);
+
+  const openPreview = async (lawId: string, articleNum: string, headerOverride?: string) => {
+    const cacheKey = `${lawId}::${articleNum}`;
+    const lawLabel = lawTitleMap.get(lawId) ?? lawId;
+    const cached = previewCacheRef.current.get(cacheKey);
+    if (cached !== undefined) {
+      if (!cached) {
+        setPreviewState({
+          loading: false,
+          header: headerOverride ?? `${lawLabel} 第${articleNum.replace(/_/g, 'の')}条`,
+          subtitle: lawId,
+          snippet: '条文データを取得できませんでした。',
+          lawId,
+          articleNum,
+          error: 'not_found',
+        });
+        return;
+      }
+      setPreviewState({
+        loading: false,
+        header: headerOverride ?? cached.title,
+        subtitle: cached.hierarchy_path || cached.law_num,
+        snippet: stripHtmlTags(cached.content).replace(/\s+/g, ' ').slice(0, 380),
+        lawId: cached.law_id,
+        articleNum: cached.article_num,
+      });
+      return;
+    }
+
+    setPreviewState({
+      loading: true,
+      header: headerOverride ?? `${lawLabel} 第${articleNum.replace(/_/g, 'の')}条`,
+      subtitle: lawId,
+      snippet: '読み込み中...',
+      lawId,
+      articleNum,
+    });
+    try {
+      const fetched = await fetchArticleDetail(lawId, articleNum);
+      previewCacheRef.current.set(cacheKey, fetched);
+      if (!fetched) {
+        setPreviewState({
+          loading: false,
+          header: headerOverride ?? `${lawLabel} 第${articleNum.replace(/_/g, 'の')}条`,
+          subtitle: lawId,
+          snippet: '条文データが見つかりませんでした。',
+          lawId,
+          articleNum,
+          error: 'not_found',
+        });
+        return;
+      }
+      setPreviewState({
+        loading: false,
+        header: headerOverride ?? fetched.title,
+        subtitle: fetched.hierarchy_path || fetched.law_num,
+        snippet: stripHtmlTags(fetched.content).replace(/\s+/g, ' ').slice(0, 380),
+        lawId: fetched.law_id,
+        articleNum: fetched.article_num,
+      });
+    } catch {
+      setPreviewState({
+        loading: false,
+        header: headerOverride ?? `${lawLabel} 第${articleNum.replace(/_/g, 'の')}条`,
+        subtitle: lawId,
+        snippet: 'プレビューの読み込みに失敗しました。',
+        lawId,
+        articleNum,
+        error: 'fetch_error',
+      });
+    }
+  };
+
+  const handleExpandYomikae = async (grp: YomikaeTargetGroup) => {
+    setYomikaeResults((prev) => ({
+      ...prev,
+      [grp.key]: {
+        loading: true,
+        targetDetail: null,
+        applied: null,
+        viewMode: prev[grp.key]?.viewMode ?? 'inline',
+      },
+    }));
+    try {
+      const targetDetail = await fetchArticleDetail(grp.targetLawId, grp.targetArticleNum);
+      if (!targetDetail) {
+        setYomikaeResults((prev) => ({
+          ...prev,
+          [grp.key]: {
+            loading: false,
+            targetDetail: null,
+            applied: null,
+            viewMode: 'inline',
+            error: '準用先の条文が見つかりませんでした。',
+          },
+        }));
+        return;
+      }
+      const cleanOriginal = stripHtmlTags(targetDetail.content);
+      const applied = applyYomikaeRules(cleanOriginal, grp.rules);
+      setYomikaeResults((prev) => ({
+        ...prev,
+        [grp.key]: {
+          loading: false,
+          targetDetail,
+          applied,
+          viewMode: prev[grp.key]?.viewMode ?? 'inline',
+        },
+      }));
+    } catch (err) {
+      setYomikaeResults((prev) => ({
+        ...prev,
+        [grp.key]: {
+          loading: false,
+          targetDetail: null,
+          applied: null,
+          viewMode: 'inline',
+          error: err instanceof Error ? err.message : '読替えの適用に失敗しました',
+        },
+      }));
+    }
+  };
 
   const handleToggleFolder = (id: string) => {
     setExpandedIds((prev) => {
@@ -292,10 +514,76 @@ export function ViewerTab({
   };
 
   // DOMPurify.sanitize() によるサニタイズ済み HTML のみを生成
-  const sanitizedHtml = useMemo(
-    () => (detail ? renderSafeMarkdown(detail.content) : ''),
-    [detail],
-  );
+  const sanitizedHtml = useMemo(() => {
+    if (!detail) return '';
+    const baseHtml = renderSafeMarkdown(detail.content);
+    if (!highlightTerms || lawDefinedTermMap.size === 0) {
+      return baseHtml;
+    }
+    return annotateDefinedTermsHtml(baseHtml, lawDefinedTermMap);
+  }, [detail, highlightTerms, lawDefinedTermMap]);
+
+  const handleReaderBodyClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const targetEl = e.target as HTMLElement | null;
+    if (!targetEl) return;
+
+    const mark = targetEl.closest('mark.term-inline');
+    if (mark) {
+      const term = mark.getAttribute('data-term') ?? '';
+      const defArt = mark.getAttribute('data-def-article') ?? '';
+      if (selectedLawId && defArt) {
+        void openPreview(selectedLawId, defArt, `定義規定「${term}」`);
+      }
+      return;
+    }
+
+    const anchor = targetEl.closest('a');
+    if (!anchor) return;
+    const href = anchor.getAttribute('href') ?? '';
+    const parsed = parseMarkdownArticleHref(href);
+    if (!parsed) return;
+
+    e.preventDefault();
+    if (!parsed.isExternal) {
+      if (!parsed.articleNum && parsed.anchorId) {
+        jumpToAnchor(parsed.anchorId);
+      } else if (parsed.articleNum) {
+        if (parsed.anchorId) setPendingAnchorId(parsed.anchorId);
+        onSelectArticle(parsed.articleNum);
+      }
+      return;
+    }
+
+    if (parsed.dirName) {
+      const dirPrefix = parsed.dirName.replace(/…$/, '');
+      const extMatch = (detail?.external_references ?? [])
+        .map((r) => parseExternalReference(r, lawTitleMap))
+        .find((p) => {
+          const t = lawTitleMap.get(p.lawId) ?? '';
+          return (
+            (t === parsed.dirName || (parsed.dirName!.endsWith('…') && t.startsWith(dirPrefix))) &&
+            (!parsed.articleNum || p.articleNum === parsed.articleNum)
+          );
+        });
+      const catMatch = extMatch
+        ? { law_id: extMatch.lawId }
+        : catalog.find((l) => {
+            const cleaned = l.law_title.replace(/[^\w\u3040-\u30ff\u4e00-\u9faf]/g, '');
+            return (
+              l.law_title === parsed.dirName ||
+              cleaned === parsed.dirName ||
+              (parsed.dirName!.endsWith('…') &&
+                (l.law_title.startsWith(dirPrefix) || cleaned.startsWith(dirPrefix)))
+            );
+          });
+      if (catMatch) {
+        if (parsed.anchorId) setPendingAnchorId(parsed.anchorId);
+        onSelectLaw(catMatch.law_id, parsed.articleNum ?? undefined);
+      } else {
+        onNotify('info', `他法令「${parsed.dirName}」は現在のデータセットに見つかりませんでした。`);
+      }
+    }
+  };
 
   return (
     <div className="viewer-grid">
@@ -475,8 +763,22 @@ export function ViewerTab({
                       定義: {term}
                     </span>
                   ))}
+                  {yomikaeGroups.length > 0 && (
+                    <span className="chip violet">読替え {yomikaeGroups.length} 件</span>
+                  )}
                 </div>
-                <div style={{ display: 'flex', gap: '0.5rem' }}>
+                <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                  {lawDefinedTermMap.size > 0 && (
+                    <button
+                      type="button"
+                      className={`btn ${highlightTerms ? 'active' : ''}`}
+                      aria-pressed={highlightTerms}
+                      onClick={() => setHighlightTerms((prev) => !prev)}
+                    >
+                      <Highlighter size={14} />
+                      用語ハイライト
+                    </button>
+                  )}
                   <button type="button" className="btn" onClick={handleCopyRagContext}>
                     <Copy size={14} />
                     RAG用にコピー
@@ -492,11 +794,279 @@ export function ViewerTab({
                 </div>
               </div>
 
+              {childAnchors.length >= 2 && (
+                <div className="anchor-bar" aria-label="条文内アンカー目次">
+                  <span className="anchor-bar-label">
+                    <ListTree size={13} />
+                    項・号ジャンプ:
+                  </span>
+                  <div className="chip-row">
+                    {childAnchors.map((a) => (
+                      <button
+                        key={a.id}
+                        type="button"
+                        className="chip"
+                        onClick={() => {
+                          if (!jumpToAnchor(a.id)) {
+                            onNotify(
+                              'info',
+                              `アンカー「${a.label}」の位置が本文に見つかりませんでした。`,
+                            );
+                          }
+                        }}
+                      >
+                        {a.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {previewState && (
+                <div className="preview-popover" role="region" aria-label={previewState.header}>
+                  <div className="preview-popover-header">
+                    <div>
+                      <div className="preview-popover-title">{previewState.header}</div>
+                      <div className="preview-popover-subtitle">{previewState.subtitle}</div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn-icon"
+                      aria-label="プレビューを閉じる"
+                      onClick={() => setPreviewState(null)}
+                    >
+                      <X size={14} />
+                    </button>
+                  </div>
+                  <p className="preview-popover-body">{previewState.snippet}</p>
+                  {!previewState.loading && !previewState.error && (
+                    <div className="preview-popover-actions">
+                      <button
+                        type="button"
+                        className="btn primary"
+                        onClick={() => {
+                          const { lawId, articleNum } = previewState;
+                          setPreviewState(null);
+                          if (lawId === selectedLawId) {
+                            onSelectArticle(articleNum);
+                          } else {
+                            onSelectLaw(lawId, articleNum);
+                          }
+                        }}
+                      >
+                        この条文を開く
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* DOMPurify.sanitize によりサニタイズ済みの HTML のみ挿入する */}
               <div
+                ref={readerBodyRef}
                 className="markdown-body"
+                onClick={handleReaderBodyClick}
                 dangerouslySetInnerHTML={{ __html: sanitizedHtml }}
               />
+
+              {yomikaeGroups.length > 0 && (() => {
+                const activeGroup =
+                  yomikaeGroups.find((g) => g.key === selectedYomikaeKey) ?? yomikaeGroups[0];
+                const activeRes = yomikaeResults[activeGroup.key];
+                const targetLawTitle =
+                  lawTitleMap.get(activeGroup.targetLawId) ?? activeGroup.targetLawId;
+                const canOpenTarget =
+                  activeGroup.targetLawId === selectedLawId ||
+                  lawTitleMap.has(activeGroup.targetLawId);
+
+                return (
+                  <section className="yomikae-panel" aria-label="読替え・準用ルール">
+                    <div className="yomikae-panel-header">
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+                        <GitCompare size={15} color="#a78bfa" />
+                        <h4 style={{ margin: 0, fontSize: '0.88rem' }}>
+                          読替え・準用シミュレーション ({yomikaeGroups.length} 件の準用先)
+                        </h4>
+                      </div>
+                      <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className="btn primary"
+                          disabled={Boolean(activeRes?.loading)}
+                          onClick={() => void handleExpandYomikae(activeGroup)}
+                        >
+                          <GitCompare size={14} />
+                          {activeRes?.loading ? '展開中...' : '仮想展開して比較'}
+                        </button>
+                        {canOpenTarget && (
+                          <button
+                            type="button"
+                            className="btn"
+                            onClick={() => {
+                              if (activeGroup.targetLawId === selectedLawId) {
+                                onSelectArticle(activeGroup.targetArticleNum);
+                              } else {
+                                onSelectLaw(activeGroup.targetLawId, activeGroup.targetArticleNum);
+                              }
+                            }}
+                          >
+                            準用先条文を開く
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="chip-row">
+                      {yomikaeGroups.map((grp) => {
+                        const grpLaw = lawTitleMap.get(grp.targetLawId) ?? grp.targetLawId;
+                        const grpArt = `第${grp.targetArticleNum.replace(/_/g, 'の')}条`;
+                        const grpPara =
+                          grp.targetParagraph !== null ? ` 第${grp.targetParagraph}項` : '';
+                        return (
+                          <button
+                            key={grp.key}
+                            type="button"
+                            className={`chip ${grp.key === activeGroup.key ? 'active' : ''}`}
+                            onClick={() => setSelectedYomikaeKey(grp.key)}
+                          >
+                            {grpLaw} {grpArt}
+                            {grpPara} ({grp.rules.length})
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <ul className="yomikae-rule-list">
+                      {activeGroup.rules.map((rule, idx) => (
+                        <li key={`${idx}-${rule.before_text}`} className="yomikae-rule-item">
+                          <span className="yomikae-rule-kind">{rule.kind}</span>
+                          <code>{rule.before_text}</code>
+                          <span>→</span>
+                          <code>{rule.after_text}</code>
+                        </li>
+                      ))}
+                    </ul>
+
+                    {activeRes && (
+                      <div className="yomikae-result">
+                        {activeRes.loading ? (
+                          <div style={{ fontSize: '0.82rem', color: '#94a3b8' }}>
+                            {targetLawTitle} 第{activeGroup.targetArticleNum.replace(/_/g, 'の')}条
+                            を取得して読替えを適用中...
+                          </div>
+                        ) : activeRes.error ? (
+                          <div style={{ fontSize: '0.82rem', color: '#fb7185' }}>
+                            {activeRes.error}
+                          </div>
+                        ) : activeRes.applied && activeRes.targetDetail ? (
+                          <>
+                            <div className="yomikae-result-bar">
+                              <span style={{ fontSize: '0.78rem', color: '#cbd5e1' }}>
+                                適用: {activeRes.applied.appliedRules.length} 件 / 未一致:{' '}
+                                {activeRes.applied.unmatchedRules.length} 件
+                              </span>
+                              <div style={{ display: 'flex', gap: '0.45rem', alignItems: 'center' }}>
+                                <div className="segmented" style={{ width: 'auto' }}>
+                                  <button
+                                    type="button"
+                                    className={activeRes.viewMode === 'inline' ? 'active' : ''}
+                                    onClick={() =>
+                                      setYomikaeResults((prev) => ({
+                                        ...prev,
+                                        [activeGroup.key]: {
+                                          ...prev[activeGroup.key],
+                                          viewMode: 'inline',
+                                        },
+                                      }))
+                                    }
+                                  >
+                                    インライン差分
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className={activeRes.viewMode === 'lines' ? 'active' : ''}
+                                    onClick={() =>
+                                      setYomikaeResults((prev) => ({
+                                        ...prev,
+                                        [activeGroup.key]: {
+                                          ...prev[activeGroup.key],
+                                          viewMode: 'lines',
+                                        },
+                                      }))
+                                    }
+                                  >
+                                    行差分
+                                  </button>
+                                </div>
+                                <button
+                                  type="button"
+                                  className="btn"
+                                  onClick={async () => {
+                                    const text = [
+                                      `## [仮想読替展開] ${detail.law_title} → ${activeRes.targetDetail!.law_title} 第${activeRes.targetDetail!.article_num}条`,
+                                      `- 読替え根拠: ${detail.title}`,
+                                      '',
+                                      activeRes.applied!.transformedText,
+                                    ].join('\n');
+                                    try {
+                                      await navigator.clipboard.writeText(text);
+                                      onNotify(
+                                        'success',
+                                        '仮想展開条文 (RAG用) をクリップボードにコピーしました',
+                                      );
+                                    } catch {
+                                      onNotify('error', 'クリップボードへのコピーに失敗しました');
+                                    }
+                                  }}
+                                >
+                                  <Copy size={13} />
+                                  仮想条文をコピー (RAG用)
+                                </button>
+                              </div>
+                            </div>
+
+                            {activeRes.viewMode === 'inline' ? (
+                              <div className="yomikae-diff-body">
+                                {activeRes.applied.segments.map((seg, idx) =>
+                                  seg.kind === 'removed' ? (
+                                    <del key={idx} className="yomikae-del">
+                                      {seg.text}
+                                    </del>
+                                  ) : seg.kind === 'added' ? (
+                                    <ins key={idx} className="yomikae-ins">
+                                      {seg.text}
+                                    </ins>
+                                  ) : (
+                                    <span key={idx}>{seg.text}</span>
+                                  ),
+                                )}
+                              </div>
+                            ) : (
+                              <div className="diff-lines">
+                                {computeLineDiff(
+                                  activeRes.applied.originalText,
+                                  activeRes.applied.transformedText,
+                                ).map((line, idx) => (
+                                  <div key={idx} className={`diff-line ${line.type}`}>
+                                    <span className="diff-prefix">
+                                      {line.type === 'added'
+                                        ? '+'
+                                        : line.type === 'removed'
+                                          ? '-'
+                                          : ' '}
+                                    </span>
+                                    <span>{line.text || ' '}</span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </>
+                        ) : null}
+                      </div>
+                    )}
+                  </section>
+                );
+              })()}
 
               <div className="refs-panel">
                 <div>
@@ -509,15 +1079,27 @@ export function ViewerTab({
                         const target = parseRefArticleKey(ref);
                         const clickable = target && articleNumSet.has(target);
                         return (
-                          <button
-                            key={ref}
-                            type="button"
-                            className={`chip ${clickable ? 'active' : ''}`}
-                            disabled={!clickable}
-                            onClick={() => target && onSelectArticle(target)}
-                          >
-                            {ref}
-                          </button>
+                          <span key={ref} className="chip-pair">
+                            <button
+                              type="button"
+                              className={`chip ${clickable ? 'active' : ''}`}
+                              disabled={!clickable}
+                              onClick={() => target && onSelectArticle(target)}
+                            >
+                              {ref}
+                            </button>
+                            {clickable && target && selectedLawId && (
+                              <button
+                                type="button"
+                                className="chip-preview-btn"
+                                aria-label={`${ref} をプレビュー`}
+                                title="クイックプレビュー"
+                                onClick={() => void openPreview(selectedLawId, target)}
+                              >
+                                <Eye size={12} />
+                              </button>
+                            )}
+                          </span>
                         );
                       })}
                     </div>
@@ -534,15 +1116,27 @@ export function ViewerTab({
                         const target = parseRefArticleKey(ref);
                         const clickable = target && articleNumSet.has(target);
                         return (
-                          <button
-                            key={ref}
-                            type="button"
-                            className={`chip ${clickable ? 'amber' : ''}`}
-                            disabled={!clickable}
-                            onClick={() => target && onSelectArticle(target)}
-                          >
-                            {ref}
-                          </button>
+                          <span key={ref} className="chip-pair">
+                            <button
+                              type="button"
+                              className={`chip ${clickable ? 'amber' : ''}`}
+                              disabled={!clickable}
+                              onClick={() => target && onSelectArticle(target)}
+                            >
+                              {ref}
+                            </button>
+                            {clickable && target && selectedLawId && (
+                              <button
+                                type="button"
+                                className="chip-preview-btn"
+                                aria-label={`${ref} をプレビュー`}
+                                title="クイックプレビュー"
+                                onClick={() => void openPreview(selectedLawId, target)}
+                              >
+                                <Eye size={12} />
+                              </button>
+                            )}
+                          </span>
                         );
                       })}
                     </div>
@@ -557,16 +1151,30 @@ export function ViewerTab({
                         const parsed = parseExternalReference(ref, lawTitleMap);
                         const hasLaw = lawTitleMap.has(parsed.lawId);
                         return hasLaw ? (
-                          <button
-                            key={ref}
-                            type="button"
-                            className="chip amber"
-                            onClick={() =>
-                              onSelectLaw(parsed.lawId, parsed.articleNum ?? undefined)
-                            }
-                          >
-                            {parsed.label}
-                          </button>
+                          <span key={ref} className="chip-pair">
+                            <button
+                              type="button"
+                              className="chip amber"
+                              onClick={() =>
+                                onSelectLaw(parsed.lawId, parsed.articleNum ?? undefined)
+                              }
+                            >
+                              {parsed.label}
+                            </button>
+                            {parsed.articleNum && (
+                              <button
+                                type="button"
+                                className="chip-preview-btn"
+                                aria-label={`${parsed.label} をプレビュー`}
+                                title="クイックプレビュー"
+                                onClick={() =>
+                                  void openPreview(parsed.lawId, parsed.articleNum!)
+                                }
+                              >
+                                <Eye size={12} />
+                              </button>
+                            )}
+                          </span>
                         ) : (
                           <span key={ref} className="chip amber">
                             {parsed.label}
