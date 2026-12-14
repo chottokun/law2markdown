@@ -67,6 +67,7 @@ describe('AnalyticsTab interactive analytics & SQL drill-down', () => {
   };
 
   it('renders external KPI/charts, makes SQL law_id/article_num clickable, and toggles SQL chart view', async () => {
+    const getCtxSpy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
     fetchAnalyticsSummaryMock.mockResolvedValue(summary);
     runSandboxSqlMock.mockResolvedValue({
       columns: ['law_id', 'law_title', 'article_num', 'ref_count'],
@@ -87,6 +88,7 @@ describe('AnalyticsTab interactive analytics & SQL drill-down', () => {
       expect(screen.getByText('他法令参照エッジ数')).toBeInTheDocument();
       expect(screen.getByText('法令種別の分布')).toBeInTheDocument();
       expect(screen.getByText('他法令からの被参照数 Top 15')).toBeInTheDocument();
+      expect(getCtxSpy).toHaveBeenCalledTimes(5);
     });
 
     fireEvent.click(screen.getByRole('button', { name: 'SQL を実行 (Ctrl+Enter)' }));

@@ -88,15 +88,16 @@ export function AnalyticsTab({
     setLoadingSummary(true);
     fetchAnalyticsSummary()
       .then((res) => {
-        if (!cancelled) setSummary(res);
+        if (!cancelled) {
+          setSummary(res);
+          setLoadingSummary(false);
+        }
       })
       .catch((err) => {
         if (!cancelled) {
           onNotify('error', err instanceof Error ? err.message : '統計データの集計に失敗しました');
+          setLoadingSummary(false);
         }
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingSummary(false);
       });
     return () => {
       cancelled = true;
@@ -113,7 +114,7 @@ export function AnalyticsTab({
 
   // サマリー用 Chart.js インスタンス描画
   useEffect(() => {
-    if (!summary) return;
+    if (loadingSummary || !summary) return;
     const charts: Chart[] = [];
 
     const pushChart = (chart: Chart | null) => {
@@ -298,7 +299,7 @@ export function AnalyticsTab({
         chart.destroy();
       }
     };
-  }, [summary, lawTypeDist]);
+  }, [loadingSummary, summary, lawTypeDist]);
 
   const sqlChartSpec = useMemo(() => {
     if (!sqlResult || sqlResult.rows.length < 2 || sqlResult.rows.length > 50) {
