@@ -140,22 +140,43 @@ def parse_item(item_elem: etree._Element) -> ItemContent:
         for sub in item_elem.findall(f"./{tag_name}"):
             subitems.append(parse_item(sub))
 
-    return ItemContent(title=title, sentences=sentences, subitems=subitems, tables=tables)
+    return ItemContent(
+        num=item_elem.get("Num", ""),
+        title=title,
+        sentences=sentences,
+        subitems=subitems,
+        tables=tables,
+    )
 
 
 def parse_paragraph(para_elem: etree._Element) -> ParagraphContent:
     """Parse Paragraph element."""
     p_num = clean_text_asis(para_elem.find("./ParagraphNum"))
+    p_xml_num = para_elem.get("Num", "")
     sentences = [clean_text_asis(s) for s in para_elem.findall("./ParagraphSentence/Sentence")]
     items = [parse_item(item) for item in para_elem.findall("./Item")]
     tables = [parse_table_struct(t) for t in para_elem.findall("./TableStruct")]
 
     return ParagraphContent(
         num=p_num,
+        xml_num=p_xml_num,
         sentences=[s for s in sentences if s],
         items=items,
         tables=tables,
     )
+
+
+def _is_deleted_article(paragraphs: list[ParagraphContent]) -> bool:
+    """Return True if the article body consists solely of a deletion marker."""
+    if not paragraphs:
+        return False
+    if len(paragraphs) != 1:
+        return False
+    p = paragraphs[0]
+    if p.items or p.tables:
+        return False
+    joined = "".join(p.sentences).strip()
+    return joined in ("削除", "削除。")
 
 
 def generate_appdx_id(appdx_type: str, num_str: str, title: str) -> str:
@@ -215,6 +236,7 @@ def parse_article(
     art_id = generate_article_id(num_str, art_title)
 
     paragraphs = [parse_paragraph(p) for p in art_elem.findall("./Paragraph")]
+    is_deleted = _is_deleted_article(paragraphs)
 
     # Build hierarchy_path
     path_nodes: list[str] = []
@@ -240,6 +262,7 @@ def parse_article(
         subsection=subsection,
         division=division,
         hierarchy_path=hierarchy_path,
+        is_deleted=is_deleted,
     )
 
 

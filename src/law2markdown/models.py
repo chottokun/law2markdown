@@ -52,6 +52,7 @@ class TableContent:
 class ItemContent:
     """号コンテンツ（再帰構造）."""
 
+    num: str = ""
     title: str = ""
     sentences: list[str] = field(default_factory=list)
     subitems: list["ItemContent"] = field(default_factory=list)
@@ -63,6 +64,7 @@ class ParagraphContent:
     """項コンテンツ."""
 
     num: str = ""
+    xml_num: str = ""
     sentences: list[str] = field(default_factory=list)
     items: list[ItemContent] = field(default_factory=list)
     tables: list[TableContent] = field(default_factory=list)
@@ -80,6 +82,20 @@ class ChildAnchor:
 
 
 @dataclass
+class ReferenceTarget:
+    """構造化された参照先情報."""
+
+    law_id: str = ""
+    article_id: str = ""
+    article_num: str = ""
+    paragraph_num: int | None = None
+    item_num: str = ""
+    anchor_id: str = ""
+    ref_kind: str = "article"  # "article" | "relative" | "range" | "table" | "external"
+    raw_text: str = ""
+
+
+@dataclass
 class ArticleContent:
     """条文コンテンツ."""
 
@@ -94,8 +110,10 @@ class ArticleContent:
     subsection: str = ""
     division: str = ""
     hierarchy_path: str = ""
+    is_deleted: bool = False
     outbound_references: list[str] = field(default_factory=list)
     inbound_references: list[str] = field(default_factory=list)
+    structured_references: list[ReferenceTarget] = field(default_factory=list)
     defined_terms: list[str] = field(default_factory=list)
     referenced_terms: list[str] = field(default_factory=list)
     child_anchors: list[ChildAnchor] = field(default_factory=list)

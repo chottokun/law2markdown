@@ -1,10 +1,14 @@
 """Reference analyzer for extracting citations, delegations, and building graphs."""
 
+from __future__ import annotations
+
 import re
+from dataclasses import dataclass
+from typing import Any
 
-from law2markdown.models import AppdxContent, ArticleContent, ItemContent
+from law2markdown.models import AppdxContent, ArticleContent, ItemContent, ReferenceTarget
 
-KANJI_DIGITS = {
+KANJI_DIGITS: dict[str, int] = {
     "〇": 0,
     "零": 0,
     "一": 1,
@@ -18,12 +22,66 @@ KANJI_DIGITS = {
     "九": 9,
 }
 
-KANJI_UNITS = {
+KANJI_UNITS: dict[str, int] = {
     "十": 10,
     "百": 100,
     "千": 1000,
     "万": 10000,
 }
+
+_NUM_CHARS = r"[〇零一二三四五六七八九十百千万\d]+"
+_REL_COUNT_CHARS = r"[二三四五六七八九十]+"
+
+_COMPOUND_REF_RE = re.compile(
+    rf"(?=第|前|次|同)"
+    rf"(?:第(?P<art_main>{_NUM_CHARS})条(?P<art_sub>(?:の{_NUM_CHARS})*)"
+    rf"|(?P<art_rel>前条|次条|同条|前(?P<art_prev_n>{_REL_COUNT_CHARS})条)(?!例))?"
+    rf"(?:第(?P<para_num>{_NUM_CHARS})項"
+    rf"|(?P<para_rel>前項|次項|同項|前(?P<para_prev_n>{_REL_COUNT_CHARS})項))?"
+    rf"(?:第(?P<item_main>{_NUM_CHARS})号(?P<item_sub>(?:の{_NUM_CHARS})*)"
+    rf"|(?P<item_rel>前号|次号|同号|前(?P<item_prev_n>{_REL_COUNT_CHARS})号))?"
+)
+
+_PAREN_SEGMENT_RE = re.compile(r"（[^（）]*）")
+_CONNECTOR_GAP_RE = re.compile(
+    r"^(?:、|及び|並びに|又は|若しくは|から|まで|の規定|本文|ただし書|"
+    r"前段|後段|柱書き|各号列記以外の部分|各号|\s)*$"
+)
+
+_LOCAL_LAW_PREFIX_RE = re.compile(
+    r"(?:この法律|この政令|この省令|この府令|この規則|この命令|本法)$"
+)
+_SKIP_PREFIX_RE = re.compile(
+    r"(?:附則|別表(?:第?[〇零一二三四五六七八九十百千万\d]+)?|別記|様式|別紙|"
+    r"附録|付録|改正前の|廃止前の|施行前の|旧)$"
+)
+_SAME_FOREIGN_RE = re.compile(r"(?:同法|同令|同政令|同省令|同府令|同規則|同勅令)$")
+_FOREIGN_LAW_NUM_RE = re.compile(
+    r"（(?:明治|大正|昭和|平成|令和)(?:[〇零一二三四五六七八九十百千]+|元)年[^（）「」、。]{1,40}第[〇零一二三四五六七八九十百千]+号）$"
+)
+_FOREIGN_LAW_NAME_RE = re.compile(
+    r"([一-龥ァ-ヶー]{1,40}(?:法律|政令|省令|府令|勅令|規則|規程|条約|協定|法|令))$"
+)
+_NON_LAW_NOUNS: frozenset[str] = frozenset(
+    {
+        "方法",
+        "違法",
+        "適法",
+        "合法",
+        "手法",
+        "立法",
+        "司法",
+        "法令",
+        "命令",
+        "指令",
+        "訓令",
+        "政令",
+        "省令",
+        "府令",
+        "規則",
+        "法律",
+    }
+)
 
 
 def kanji_to_int(k_str: str) -> int:
@@ -75,8 +133,111 @@ def kanji_to_int(k_str: str) -> int:
     return total
 
 
+def normalize_num_parts(main_str: str, sub_str: str = "") -> str:
+    """Normalize kanji/digit main and sub numbers to e-Gov Num format (e.g. '12_2')."""
+    parts = [str(kanji_to_int(main_str))]
+    if sub_str:
+        for sub in re.findall(rf"の({_NUM_CHARS})", sub_str):
+            parts.append(str(kanji_to_int(sub)))
+    return "_".join(parts)
+
+
+def parse_num_tuple(num_str: str) -> tuple[int, ...] | None:
+    """Parse normalized e-Gov Num string (e.g. '12_2') into integer tuple for ordering."""
+    if not num_str or ":" in num_str:
+        return None
+    try:
+        return tuple(int(part) for part in num_str.split("_"))
+    except ValueError:
+        return None
+
+
+def mask_quoted_segments(text: str) -> str:
+    """Mask text inside Japanese quotation marks 「...」 while preserving string length.
+
+    Nested quotation marks are handled via a depth counter. The outermost 「 and 」
+    are preserved while all inner characters are replaced with '＿'.
+    """
+    out: list[str] = []
+    depth = 0
+    for ch in text:
+        if ch == "「":
+            depth += 1
+            out.append("「" if depth == 1 else "＿")
+        elif ch == "」":
+            if depth > 0:
+                depth -= 1
+                out.append("」" if depth == 0 else "＿")
+            else:
+                out.append(ch)
+        else:
+            out.append("＿" if depth > 0 else ch)
+    return "".join(out)
+
+
+def _compute_bracket_depths(text: str) -> list[int]:
+    """Compute nesting depth of full-width parentheses （...） at each character index."""
+    depths: list[int] = []
+    depth = 0
+    for ch in text:
+        if ch == "（":
+            depth += 1
+            depths.append(depth)
+        elif ch == "）":
+            depths.append(depth)
+            depth = max(0, depth - 1)
+        else:
+            depths.append(depth)
+    return depths
+
+
+def _is_connector_gap(gap: str) -> bool:
+    """Return True if the text between two references contains only connectors/parentheticals."""
+    cleaned = gap
+    prev = None
+    while prev != cleaned:
+        prev = cleaned
+        cleaned = _PAREN_SEGMENT_RE.sub("", cleaned)
+    return bool(_CONNECTOR_GAP_RE.match(cleaned))
+
+
+def _classify_prefix(prefix: str) -> tuple[str, str]:
+    """Classify the prefix immediately preceding a reference token.
+
+    Returns:
+        Tuple of (kind, matched_label) where kind is one of:
+        'local', 'skip', 'same_foreign', 'foreign', or 'none'.
+    """
+    stripped = prefix.rstrip()
+    if not stripped:
+        return "none", ""
+
+    if _LOCAL_LAW_PREFIX_RE.search(stripped):
+        return "local", ""
+
+    if _SKIP_PREFIX_RE.search(stripped):
+        return "skip", ""
+
+    if _SAME_FOREIGN_RE.search(stripped):
+        return "same_foreign", stripped[-2:]
+
+    if _FOREIGN_LAW_NUM_RE.search(stripped):
+        return "foreign", ""
+
+    m_name = _FOREIGN_LAW_NAME_RE.search(stripped)
+    if m_name:
+        cand = m_name.group(1)
+        if cand not in _NON_LAW_NOUNS and not cand.endswith(
+            ("方法", "違法", "適法", "合法", "手法", "立法", "司法", "法令", "命令", "指令")
+        ):
+            return "foreign", cand
+
+    return "none", ""
+
+
 def extract_references_from_text(text: str) -> dict[str, list[str]]:
     """Extract citations, relative references, and delegations from text."""
+    masked = mask_quoted_segments(text)
     results: dict[str, list[str]] = {
         "articles": [],
         "relative": [],
@@ -85,29 +246,40 @@ def extract_references_from_text(text: str) -> dict[str, list[str]]:
     }
 
     # Relative references
-    rel_patterns = ["前条", "次条", "前二条", "同条"]
+    rel_patterns = [
+        "前条",
+        "次条",
+        "前二条",
+        "同条",
+        "前項",
+        "次項",
+        "同項",
+        "前号",
+        "次号",
+        "同号",
+    ]
     for rel in rel_patterns:
-        if rel in text:
+        if rel in masked:
             results["relative"].append(rel)
 
     # Article citations (e.g. 第十二条, 第12条, 第一条の二)
     art_matches = re.findall(
-        r"第([〇一二三四五六七八九十百千万\d]+)条(?:の([〇一二三四五六七八九十百千万\d]+))?",
-        text,
+        rf"第({_NUM_CHARS})条((?:の{_NUM_CHARS})*)",
+        masked,
     )
-    for main_num, sub_num in art_matches:
-        raw_match = f"第{main_num}条" + (f"の{sub_num}" if sub_num else "")
+    for main_num, sub_part in art_matches:
+        raw_match = f"第{main_num}条{sub_part}"
         results["articles"].append(raw_match)
 
     # Delegation patterns (e.g. 政令で定める, 厚生労働省令で定める)
     del_matches = re.findall(
         r"([^\s、。]{0,10}(?:政令|府省令|省令|規則|告示|府令|令)で定め(?:る|た|ている))",
-        text,
+        masked,
     )
     results["delegations"].extend(del_matches)
 
     # Appendix tables (e.g. 別表第一, 別表第1)
-    tbl_matches = re.findall(r"別表第?([〇一二三四五六七八九十百千万\d]+)", text)
+    tbl_matches = re.findall(rf"別表第?({_NUM_CHARS})", masked)
     for m in tbl_matches:
         results["tables"].append(f"別表第{m}")
 
@@ -116,9 +288,9 @@ def extract_references_from_text(text: str) -> dict[str, list[str]]:
 
 def _collect_article_text(art: ArticleContent) -> str:
     """Collect all sentences from an article's paragraphs and items."""
-    parts = []
+    parts: list[str] = []
 
-    def _walk_item(item: ItemContent):
+    def _walk_item(item: ItemContent) -> None:
         parts.extend(item.sentences)
         for sub in item.subitems:
             _walk_item(sub)
@@ -131,76 +303,429 @@ def _collect_article_text(art: ArticleContent) -> str:
     return " ".join(parts)
 
 
+@dataclass
+class _ResolvedSlot:
+    """Tracks the most recently resolved reference at a given parenthesis depth."""
+
+    end: int
+    is_foreign: bool = False
+    law_id: str = ""
+    article_num: str = ""
+    article_id: str = ""
+    paragraph_num: int | None = None
+    item_num: str = ""
+
+
+def _resolve_item_anchor(
+    target_art: ArticleContent | None,
+    para_num: int | None,
+    item_num: str,
+) -> str:
+    """Build anchor_id compatible with render_article_markdown (e.g. 'p2' or 'p2-i1')."""
+    if para_num is None:
+        return ""
+    if not item_num:
+        return f"p{para_num}"
+    if target_art and 1 <= para_num <= len(target_art.paragraphs):
+        para = target_art.paragraphs[para_num - 1]
+        for idx, it in enumerate(para.items, start=1):
+            if it.num == item_num:
+                return f"p{para_num}-i{idx}"
+            if it.title and str(kanji_to_int(it.title)) == item_num:
+                return f"p{para_num}-i{idx}"
+    if item_num.isdigit():
+        return f"p{para_num}-i{item_num}"
+    return f"p{para_num}"
+
+
+def _extract_unit_references(
+    text: str,
+    articles: list[ArticleContent],
+    art_by_num: dict[str, ArticleContent],
+    art_idx: int,
+    para_idx: int | None,
+    item_idx: int | None,
+    external_resolver: Any | None = None,
+) -> list[ReferenceTarget]:
+    """Extract and resolve structured references within a single paragraph or item unit."""
+    if not text:
+        return []
+
+    masked = mask_quoted_segments(text)
+    depths = _compute_bracket_depths(masked)
+    curr_art = articles[art_idx]
+    results: list[ReferenceTarget] = []
+
+    last_by_depth: dict[int, _ResolvedSlot] = {}
+    last_any: _ResolvedSlot | None = None
+
+    for m in _COMPOUND_REF_RE.finditer(masked):
+        if m.start() == m.end():
+            continue
+
+        # Ignore matches immediately followed by 様式/書式
+        tail_preview = masked[m.end() : m.end() + 2]
+        if tail_preview in ("様式", "書式"):
+            continue
+
+        start_pos = m.start()
+        dep = depths[start_pos]
+        for k in [k for k in last_by_depth if k > dep]:
+            del last_by_depth[k]
+
+        gd = m.groupdict()
+        art_main = gd.get("art_main")
+        art_sub = gd.get("art_sub") or ""
+        art_rel = gd.get("art_rel")
+        art_prev_n = gd.get("art_prev_n")
+        para_str = gd.get("para_num")
+        para_rel = gd.get("para_rel")
+        para_prev_n = gd.get("para_prev_n")
+        item_main = gd.get("item_main")
+        item_sub = gd.get("item_sub") or ""
+        item_rel = gd.get("item_rel")
+        item_prev_n = gd.get("item_prev_n")
+
+        prefix = masked[:start_pos]
+        prefix_kind, _ = _classify_prefix(prefix)
+
+        # Allow external resolver hook (used in Phase 2 corpus index integration)
+        resolved_ext_law_id = ""
+        if external_resolver is not None:
+            ext_kind, ext_law_id = external_resolver(prefix, last_any)
+            if ext_kind == "local":
+                prefix_kind = "local"
+            elif ext_kind == "skip":
+                prefix_kind = "skip"
+            elif ext_kind == "external":
+                prefix_kind = "foreign"
+                resolved_ext_law_id = ext_law_id
+
+        if prefix_kind == "skip":
+            continue
+
+        prev_same_depth = last_by_depth.get(dep)
+        is_connected = False
+        is_range_from_prev = False
+        gap_from_prev = ""
+        if prev_same_depth is not None:
+            gap_from_prev = masked[prev_same_depth.end : start_pos]
+            is_connected = _is_connector_gap(gap_from_prev)
+            if is_connected and "から" in gap_from_prev and masked[m.end() : m.end() + 2] == "まで":
+                is_range_from_prev = True
+
+        # Determine if this token targets a foreign law
+        is_foreign = False
+        target_law_id = ""
+        if prefix_kind in ("foreign", "same_foreign"):
+            is_foreign = True
+            target_law_id = resolved_ext_law_id
+            if (
+                prefix_kind == "same_foreign"
+                and not target_law_id
+                and last_any
+                and last_any.is_foreign
+            ):
+                target_law_id = last_any.law_id
+        elif prefix_kind == "none":
+            if is_connected and prev_same_depth is not None and prev_same_depth.is_foreign:
+                is_foreign = True
+                target_law_id = prev_same_depth.law_id
+            elif (
+                (
+                    art_rel == "同条"
+                    or (not art_main and not art_rel and (para_rel == "同項" or item_rel == "同号"))
+                )
+                and last_any is not None
+                and last_any.is_foreign
+            ):
+                is_foreign = True
+                target_law_id = last_any.law_id
+
+        # Resolve target article(s)
+        target_art_nums: list[str] = []
+        ref_kind = "article"
+
+        if art_main:
+            target_art_nums = [normalize_num_parts(art_main, art_sub)]
+        elif art_rel:
+            ref_kind = "relative"
+            if art_rel == "前条":
+                if not is_foreign and art_idx > 0:
+                    target_art_nums = [articles[art_idx - 1].num]
+            elif art_rel == "次条":
+                if not is_foreign and art_idx + 1 < len(articles):
+                    target_art_nums = [articles[art_idx + 1].num]
+            elif art_rel == "同条":
+                src = (
+                    prev_same_depth
+                    if (prev_same_depth and prev_same_depth.article_num)
+                    else last_any
+                )
+                if src and src.article_num:
+                    target_art_nums = [src.article_num]
+                    is_foreign = src.is_foreign
+                    target_law_id = src.law_id
+            elif art_prev_n and not is_foreign:
+                count = kanji_to_int(art_prev_n)
+                for offset in range(1, count + 1):
+                    if art_idx - offset >= 0:
+                        target_art_nums.append(articles[art_idx - offset].num)
+        else:
+            # No article specified; inherit from connected context or use current article
+            inherited_slot: _ResolvedSlot | None = None
+            if is_connected and prev_same_depth is not None and prev_same_depth.article_num:
+                inherited_slot = prev_same_depth
+            elif para_rel == "同項" or item_rel == "同号":
+                inherited_slot = (
+                    prev_same_depth
+                    if (prev_same_depth and prev_same_depth.article_num)
+                    else last_any
+                )
+            elif dep > 0 and (dep - 1) in last_by_depth:
+                outer = last_by_depth[dep - 1]
+                outer_gap = masked[outer.end : start_pos]
+                if outer_gap in ("（", "各号（", "本文（", "ただし書（"):
+                    inherited_slot = outer
+
+            if inherited_slot is not None and inherited_slot.article_num:
+                target_art_nums = [inherited_slot.article_num]
+                is_foreign = inherited_slot.is_foreign
+                target_law_id = inherited_slot.law_id
+            elif not is_foreign:
+                target_art_nums = [curr_art.num]
+
+        # Resolve target paragraph(s)
+        target_para_nums: list[int | None] = [None]
+        if para_str:
+            target_para_nums = [kanji_to_int(para_str)]
+        elif para_rel:
+            ref_kind = "relative"
+            if para_rel == "前項":
+                if para_idx is not None and para_idx > 1:
+                    target_para_nums = [para_idx - 1]
+            elif para_rel == "次項":
+                if para_idx is not None and para_idx < len(curr_art.paragraphs):
+                    target_para_nums = [para_idx + 1]
+            elif para_rel == "同項":
+                src = (
+                    prev_same_depth
+                    if (prev_same_depth and prev_same_depth.paragraph_num is not None)
+                    else last_any
+                )
+                if src and src.paragraph_num is not None:
+                    target_para_nums = [src.paragraph_num]
+            elif para_prev_n and para_idx is not None:
+                count = kanji_to_int(para_prev_n)
+                target_para_nums = [para_idx - o for o in range(1, count + 1) if para_idx - o >= 1]
+        elif (item_main or item_rel) and not art_main and not art_rel:
+            # Item-only reference inherits paragraph from context or current paragraph
+            if is_connected and prev_same_depth and prev_same_depth.paragraph_num is not None:
+                target_para_nums = [prev_same_depth.paragraph_num]
+            elif para_idx is not None:
+                target_para_nums = [para_idx]
+
+        # Resolve target item(s)
+        target_item_nums: list[str] = [""]
+        if item_main:
+            target_item_nums = [normalize_num_parts(item_main, item_sub)]
+        elif item_rel:
+            ref_kind = "relative"
+            if item_rel == "前号":
+                if item_idx is not None and item_idx > 1:
+                    target_item_nums = [str(item_idx - 1)]
+            elif item_rel == "次号":
+                if (
+                    para_idx is not None
+                    and item_idx is not None
+                    and 1 <= para_idx <= len(curr_art.paragraphs)
+                    and item_idx < len(curr_art.paragraphs[para_idx - 1].items)
+                ):
+                    target_item_nums = [str(item_idx + 1)]
+            elif item_rel == "同号":
+                src = (
+                    prev_same_depth if (prev_same_depth and prev_same_depth.item_num) else last_any
+                )
+                if src and src.item_num:
+                    target_item_nums = [src.item_num]
+            elif item_prev_n and item_idx is not None:
+                count = kanji_to_int(item_prev_n)
+                target_item_nums = [
+                    str(item_idx - o) for o in range(1, count + 1) if item_idx - o >= 1
+                ]
+
+        # Expand article or paragraph ranges (e.g. 第三条から第五条まで / 第一項から第三項まで)
+        if is_range_from_prev and prev_same_depth is not None and not is_foreign:
+            if art_main and prev_same_depth.article_num and len(target_art_nums) == 1:
+                start_t = parse_num_tuple(prev_same_depth.article_num)
+                end_t = parse_num_tuple(target_art_nums[0])
+                if start_t and end_t and start_t <= end_t:
+                    expanded_arts: list[str] = []
+                    for a in articles:
+                        at = parse_num_tuple(a.num)
+                        if at and start_t <= at <= end_t:
+                            expanded_arts.append(a.num)
+                    if expanded_arts:
+                        target_art_nums = expanded_arts
+                        ref_kind = "range"
+            elif (
+                not art_main
+                and para_str
+                and prev_same_depth.paragraph_num is not None
+                and len(target_para_nums) == 1
+                and target_para_nums[0] is not None
+                and prev_same_depth.paragraph_num <= target_para_nums[0]
+            ):
+                target_para_nums = list(
+                    range(prev_same_depth.paragraph_num, target_para_nums[0] + 1)
+                )
+                ref_kind = "range"
+
+        raw_token = text[m.start() : m.end()]
+        primary_art_num = target_art_nums[-1] if target_art_nums else ""
+        primary_para_num = target_para_nums[-1] if target_para_nums else None
+        primary_item_num = target_item_nums[-1] if target_item_nums else ""
+        primary_art_id = ""
+
+        if is_foreign:
+            if target_law_id:
+                for a_num in target_art_nums or [""]:
+                    for p_num in target_para_nums:
+                        for i_num in target_item_nums:
+                            results.append(
+                                ReferenceTarget(
+                                    law_id=target_law_id,
+                                    article_id="",
+                                    article_num=a_num,
+                                    paragraph_num=p_num,
+                                    item_num=i_num,
+                                    anchor_id=f"p{p_num}" if p_num is not None else "",
+                                    ref_kind="external",
+                                    raw_text=raw_token,
+                                )
+                            )
+        else:
+            for a_num in target_art_nums:
+                target_art = art_by_num.get(a_num)
+                t_art_id = target_art.article_id if target_art else ""
+                if a_num == primary_art_num:
+                    primary_art_id = t_art_id
+                for p_num in target_para_nums:
+                    for i_num in target_item_nums:
+                        anchor = _resolve_item_anchor(target_art, p_num, i_num)
+                        results.append(
+                            ReferenceTarget(
+                                law_id="",
+                                article_id=t_art_id,
+                                article_num=a_num,
+                                paragraph_num=p_num,
+                                item_num=i_num,
+                                anchor_id=anchor,
+                                ref_kind=ref_kind,
+                                raw_text=raw_token,
+                            )
+                        )
+
+        slot = _ResolvedSlot(
+            end=m.end(),
+            is_foreign=is_foreign,
+            law_id=target_law_id,
+            article_num=primary_art_num,
+            article_id=primary_art_id,
+            paragraph_num=primary_para_num,
+            item_num=primary_item_num,
+        )
+        last_by_depth[dep] = slot
+        last_any = slot
+
+    return results
+
+
 def build_reference_graph(
     articles: list[ArticleContent],
     appendices: list[AppdxContent] | None = None,
+    external_resolver: Any | None = None,
 ) -> None:
-    """Analyze citations in articles and populate outbound and inbound references."""
-    # Build maps for fast resolution
-    # Map from canonical article num string to ArticleContent
+    """Analyze citations in articles and populate outbound, inbound, and structured references."""
     art_by_num: dict[str, ArticleContent] = {}
-    art_by_title: dict[str, ArticleContent] = {}
     table_by_title: dict[str, AppdxContent] = {}
 
     for art in articles:
         if art.num:
             art_by_num[art.num] = art
-        if art.title:
-            art_by_title[art.title] = art
 
     if appendices:
         for app in appendices:
             if app.appdx_type == "table":
                 table_by_title[app.title] = app
 
-    # Collect outbound references for each article
-    for idx, art in enumerate(articles):
+    for art_idx, art in enumerate(articles):
         out_refs: set[str] = set()
-        text = _collect_article_text(art)
-        extracted = extract_references_from_text(text)
+        structured: list[ReferenceTarget] = []
 
-        # 1. Resolve relative references
-        for rel in extracted["relative"]:
-            if rel == "前条" and idx > 0:
-                out_refs.add(articles[idx - 1].article_id)
-            elif rel == "次条" and idx + 1 < len(articles):
-                out_refs.add(articles[idx + 1].article_id)
-            elif rel == "前二条":
-                if idx > 0:
-                    out_refs.add(articles[idx - 1].article_id)
-                if idx > 1:
-                    out_refs.add(articles[idx - 2].article_id)
+        # Walk paragraphs and items with position context for relative refs (前項 / 前号)
+        for p_idx, para in enumerate(art.paragraphs, start=1):
+            p_text = " ".join(para.sentences)
+            if p_text:
+                structured.extend(
+                    _extract_unit_references(
+                        p_text,
+                        articles,
+                        art_by_num,
+                        art_idx=art_idx,
+                        para_idx=p_idx,
+                        item_idx=None,
+                        external_resolver=external_resolver,
+                    )
+                )
 
-        # 2. Resolve article citations
-        for cite in extracted["articles"]:
-            # Check title match (e.g. 第一条, 第二条の二)
-            if cite in art_by_title:
-                target_art = art_by_title[cite]
-                if target_art.article_id != art.article_id:
-                    out_refs.add(target_art.article_id)
-                continue
+            def _walk_items(
+                items: list[ItemContent],
+                p_num_cur: int,
+                cur_art_idx: int,
+                acc: list[ReferenceTarget],
+            ) -> None:
+                for i_idx, item in enumerate(items, start=1):
+                    i_text = " ".join(item.sentences)
+                    if i_text:
+                        acc.extend(
+                            _extract_unit_references(
+                                i_text,
+                                articles,
+                                art_by_num,
+                                art_idx=cur_art_idx,
+                                para_idx=p_num_cur,
+                                item_idx=i_idx,
+                                external_resolver=external_resolver,
+                            )
+                        )
+                    if item.subitems:
+                        _walk_items(item.subitems, p_num_cur, cur_art_idx, acc)
 
-            # Parse number
-            m = re.match(
-                r"第([〇一二三四五六七八九十百千万\d]+)条(?:の([〇一二三四五六七八九十百千万\d]+))?",
-                cite,
-            )
-            if m:
-                main_val = str(kanji_to_int(m.group(1)))
-                sub_val = str(kanji_to_int(m.group(2))) if m.group(2) else ""
-                target_num = f"{main_val}_{sub_val}" if sub_val else main_val
+            _walk_items(para.items, p_idx, art_idx, structured)
 
-                if target_num in art_by_num:
-                    target_art = art_by_num[target_num]
-                    if target_art.article_id != art.article_id:
-                        out_refs.add(target_art.article_id)
+        # Populate outbound_references for resolved intra-law articles
+        for ref in structured:
+            if not ref.law_id and ref.article_id and ref.article_id != art.article_id:
+                out_refs.add(ref.article_id)
 
-        # 3. Resolve table citations
+        # Resolve table citations from masked full article text
+        full_text = _collect_article_text(art)
+        extracted = extract_references_from_text(full_text)
         for tbl in extracted["tables"]:
             for t_title, t_app in table_by_title.items():
                 if tbl in t_title or t_title in tbl:
                     out_refs.add(t_app.appdx_id)
+                    structured.append(
+                        ReferenceTarget(
+                            law_id="",
+                            article_id=t_app.appdx_id,
+                            ref_kind="table",
+                            raw_text=tbl,
+                        )
+                    )
 
+        art.structured_references = structured
         art.outbound_references = sorted(out_refs)
 
     # Build inbound references (reverse index)

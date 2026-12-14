@@ -165,7 +165,9 @@ def render_article_markdown(
 
     # Supplemental definition section
     if art.referenced_terms:
-        defn_map = {d.term: d for d in definitions} if definitions else {}
+        from law2markdown.analyzer.definition import resolve_effective_definitions
+
+        defn_map = resolve_effective_definitions(art, definitions) if definitions else {}
         lines.append("\n---")
         lines.append("## 定義用語\n")
         for term in art.referenced_terms:
@@ -393,14 +395,23 @@ def render_definitions_markdown(meta: LawMetadata, definitions: list[Any]) -> st
         f"本法令（{meta.law_num_text}）における定義規定から抽出された法定用語一覧です。\n",
     ]
 
-    for d in sorted(definitions, key=lambda x: x.term):
-        anchor_tag = f'<a id="{d.term}"></a>'
+    term_counts: dict[str, int] = {}
+    for d in sorted(
+        definitions, key=lambda x: (x.term, getattr(x, "scope_level", "law"), x.article_id)
+    ):
+        count = term_counts.get(d.term, 0) + 1
+        term_counts[d.term] = count
+        anchor_id = d.term if count == 1 else f"{d.term}-{count}"
+        anchor_tag = f'<a id="{anchor_id}"></a>'
         lines.append(f"## {anchor_tag}{d.term}\n")
         lines.append(f"- **定義文**: {d.definition_text}")
         if d.article_id:
             art_label = d.article_title or d.article_id
             lines.append(f"- **定義条文**: [{art_label}](./articles/{d.article_id}.md)")
-        if d.scope:
+        scope_path = getattr(d, "scope_path", "")
+        if d.scope and scope_path:
+            lines.append(f"- **適用範囲**: {d.scope}（{scope_path}）")
+        elif d.scope:
             lines.append(f"- **適用範囲**: {d.scope}")
         lines.append("\n---\n")
 
