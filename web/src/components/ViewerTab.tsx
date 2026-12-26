@@ -22,9 +22,10 @@ import { fetchArticleDetail, fetchLawArticles, searchArticles } from '../lib/que
 import {
   analyzeLegalStructure,
   annotateDefinedTermsHtml,
+  classifyMarkdownHref,
   enhanceLegalStructureHtml,
   parseChildAnchors,
-  parseMarkdownArticleHref,
+  rewriteRelativeMarkdownLinksHtml,
 } from '../lib/readerEnhancer';
 import { renderSafeMarkdown, stripHtmlTags } from '../lib/sanitize';
 import {
@@ -524,10 +525,40 @@ export function ViewerTab({
     }
   };
 
+  const resolveExternalLawId = (dirName: string, articleNum: string | null): string | null => {
+    const dirPrefix = dirName.replace(/…$/, '');
+    const extMatch = (detail?.external_references ?? [])
+      .map((r) => parseExternalReference(r, lawTitleMap))
+      .find((p) => {
+        const t = lawTitleMap.get(p.lawId) ?? '';
+        return (
+          (t === dirName || (dirName.endsWith('…') && t.startsWith(dirPrefix))) &&
+          (!articleNum || p.articleNum === articleNum)
+        );
+      });
+    if (extMatch) return extMatch.lawId;
+    const catMatch = catalog.find((l) => {
+      const cleaned = l.law_title.replace(/[^\w\u3040-\u30ff\u4e00-\u9faf]/g, '');
+      return (
+        l.law_title === dirName ||
+        cleaned === dirName ||
+        (dirName.endsWith('…') &&
+          (l.law_title.startsWith(dirPrefix) || cleaned.startsWith(dirPrefix)))
+      );
+    });
+    return catMatch?.law_id ?? null;
+  };
+
   // DOMPurify.sanitize() によるサニタイズ済み HTML のみを生成
   const sanitizedHtml = useMemo(() => {
     if (!detail) return '';
     let html = renderSafeMarkdown(detail.content);
+    html = rewriteRelativeMarkdownLinksHtml(html, {
+      currentLawId: selectedLawId,
+      currentArticleNum: selectedArticleNum,
+      resolveExternalLawId,
+      termToDefArticle: lawDefinedTermMap,
+    });
     if (highlightStructure || collapseParens) {
       html = enhanceLegalStructureHtml(html, {
         highlightParens: highlightStructure,
@@ -539,7 +570,17 @@ export function ViewerTab({
       html = annotateDefinedTermsHtml(html, lawDefinedTermMap);
     }
     return html;
-  }, [detail, highlightTerms, highlightStructure, collapseParens, lawDefinedTermMap]);
+  }, [
+    detail,
+    selectedLawId,
+    selectedArticleNum,
+    catalog,
+    lawTitleMap,
+    highlightTerms,
+    highlightStructure,
+    collapseParens,
+    lawDefinedTermMap,
+  ]);
 
   const handleReaderBodyClick = (e: React.MouseEvent<HTMLDivElement>) => {
     const targetEl = e.target as HTMLElement | null;
@@ -577,49 +618,70 @@ export function ViewerTab({
 
     const anchor = targetEl.closest('a');
     if (!anchor) return;
-    const href = anchor.getAttribute('href') ?? '';
-    const parsed = parseMarkdownArticleHref(href);
-    if (!parsed) return;
+    const rawHref = anchor.getAttribute('data-md-href') ?? anchor.getAttribute('href') ?? '';
+    const classified = classifyMarkdownHref(rawHref);
+    if (!classified) return;
 
     e.preventDefault();
-    if (!parsed.isExternal) {
-      if (!parsed.articleNum && parsed.anchorId) {
-        jumpToAnchor(parsed.anchorId);
-      } else if (parsed.articleNum) {
-        if (parsed.anchorId) setPendingAnchorId(parsed.anchorId);
-        onSelectArticle(parsed.articleNum);
+    if (classified.kind === 'anchor') {
+      if (classified.anchorId) jumpToAnchor(classified.anchorId);
+      return;
+    }
+
+    if (classified.kind === 'article' && !classified.isExternal) {
+      if (classified.articleNum) {
+        if (classified.anchorId) setPendingAnchorId(classified.anchorId);
+        onSelectArticle(classified.articleNum);
       }
       return;
     }
 
-    if (parsed.dirName) {
-      const dirPrefix = parsed.dirName.replace(/…$/, '');
-      const extMatch = (detail?.external_references ?? [])
-        .map((r) => parseExternalReference(r, lawTitleMap))
-        .find((p) => {
-          const t = lawTitleMap.get(p.lawId) ?? '';
-          return (
-            (t === parsed.dirName || (parsed.dirName!.endsWith('…') && t.startsWith(dirPrefix))) &&
-            (!parsed.articleNum || p.articleNum === parsed.articleNum)
-          );
-        });
-      const catMatch = extMatch
-        ? { law_id: extMatch.lawId }
-        : catalog.find((l) => {
-            const cleaned = l.law_title.replace(/[^\w\u3040-\u30ff\u4e00-\u9faf]/g, '');
-            return (
-              l.law_title === parsed.dirName ||
-              cleaned === parsed.dirName ||
-              (parsed.dirName!.endsWith('…') &&
-                (l.law_title.startsWith(dirPrefix) || cleaned.startsWith(dirPrefix)))
-            );
-          });
-      if (catMatch) {
-        if (parsed.anchorId) setPendingAnchorId(parsed.anchorId);
-        onSelectLaw(catMatch.law_id, parsed.articleNum ?? undefined);
+    if (
+      (classified.kind === 'article' || classified.kind === 'law_index') &&
+      classified.isExternal &&
+      classified.dirName
+    ) {
+      const matchedLawId = resolveExternalLawId(classified.dirName, classified.articleNum);
+      if (matchedLawId) {
+        if (classified.anchorId) setPendingAnchorId(classified.anchorId);
+        onSelectLaw(matchedLawId, classified.articleNum ?? undefined);
       } else {
-        onNotify('info', `他法令「${parsed.dirName}」は現在のデータセットに見つかりませんでした。`);
+        onNotify('info', `他法令「${classified.dirName}」は現在のデータセットに見つかりませんでした。`);
       }
+      return;
+    }
+
+    if (classified.kind === 'law_index' && !classified.isExternal) {
+      const firstArt = articles[0];
+      if (firstArt && firstArt.article_num !== selectedArticleNum) {
+        onSelectArticle(firstArt.article_num);
+        onNotify('info', '法令の先頭条文へ移動しました');
+      } else {
+        readerBodyRef.current?.closest('.reader-scroll')?.scrollTo?.({ top: 0, behavior: 'smooth' });
+        onNotify(
+          'info',
+          '現在この法令の先頭条文を表示しています（左の目次から全条文を参照できます）',
+        );
+      }
+      return;
+    }
+
+    if (classified.kind === 'definitions') {
+      const term = classified.anchorId || anchor.textContent?.trim() || '';
+      const defArt = term ? lawDefinedTermMap.get(term) : undefined;
+      if (selectedLawId && defArt) {
+        void openPreview(selectedLawId, defArt, `定義規定「${term}」`);
+      } else {
+        onNotify('info', `「${term}」の定義は上部の「用語辞典」タブから検索できます`);
+      }
+      return;
+    }
+
+    if (classified.kind === 'unsupported_md') {
+      onNotify(
+        'info',
+        `付録・附則などの個別ファイル（${classified.label}）は Web ビューワー未収録です（アーカイブ版または e-Gov 原文をご参照ください）`,
+      );
     }
   };
 

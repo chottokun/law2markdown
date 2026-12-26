@@ -18,6 +18,7 @@ const READER_SANITIZE_ATTRS = [
   'data-paren-id',
   'data-paren-toggle',
   'data-collapsed',
+  'data-md-href',
   'aria-expanded',
   'aria-label',
   'title',
@@ -120,6 +121,213 @@ export function parseMarkdownArticleHref(href: string): ParsedMarkdownHref | nul
   }
 
   return { isExternal, dirName, articleNum, anchorId };
+}
+
+export type MarkdownHrefKind =
+  | 'anchor'
+  | 'article'
+  | 'law_index'
+  | 'definitions'
+  | 'unsupported_md';
+
+export interface ClassifiedMarkdownHref {
+  kind: MarkdownHrefKind;
+  isExternal: boolean;
+  dirName: string | null;
+  articleNum: string | null;
+  anchorId: string | null;
+  label: string;
+}
+
+export interface RewriteLinksOptions {
+  currentLawId: string | null;
+  currentArticleNum: string | null;
+  resolveExternalLawId?: (dirName: string, articleNum: string | null) => string | null;
+  termToDefArticle?: ReadonlyMap<string, string>;
+}
+
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+/**
+ * 条文 Markdown 内の相対リンクを種別ごとに分類する（`../index.md`, `../../他法令/index.md`,
+ * `../definitions.md#用語`, `../appendix/...md`, `./art_...md` 等）。
+ */
+export function classifyMarkdownHref(href: string): ClassifiedMarkdownHref | null {
+  const trimmed = href.trim();
+  if (
+    !trimmed ||
+    trimmed.startsWith('#/') ||
+    /^(?:https?:|mailto:|tel:|javascript:)/i.test(trimmed)
+  ) {
+    return null;
+  }
+
+  const hashIdx = trimmed.indexOf('#');
+  const pathPart = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+  const rawAnchor = hashIdx >= 0 ? trimmed.slice(hashIdx + 1) : '';
+  const anchorId = rawAnchor ? safeDecodeURIComponent(rawAnchor) : null;
+
+  if (!pathPart) {
+    return anchorId
+      ? {
+          kind: 'anchor',
+          isExternal: false,
+          dirName: null,
+          articleNum: null,
+          anchorId,
+          label: anchorId,
+        }
+      : null;
+  }
+
+  const decodedPath = safeDecodeURIComponent(pathPart);
+  const segments = decodedPath.split('/').filter(Boolean);
+  const basename = segments[segments.length - 1] ?? decodedPath;
+
+  if (basename === 'definitions.md') {
+    return {
+      kind: 'definitions',
+      isExternal: false,
+      dirName: null,
+      articleNum: null,
+      anchorId,
+      label: anchorId || 'definitions.md',
+    };
+  }
+
+  if (basename === 'index.md') {
+    const prevSegment = segments.length >= 2 ? segments[segments.length - 2] : '';
+    const isExternalLawIndex =
+      segments.includes('..') &&
+      prevSegment !== '' &&
+      prevSegment !== '.' &&
+      prevSegment !== '..';
+    if (isExternalLawIndex) {
+      return {
+        kind: 'law_index',
+        isExternal: true,
+        dirName: prevSegment,
+        articleNum: null,
+        anchorId,
+        label: prevSegment,
+      };
+    }
+    return {
+      kind: 'law_index',
+      isExternal: false,
+      dirName: null,
+      articleNum: null,
+      anchorId,
+      label: 'index.md',
+    };
+  }
+
+  const parsedArticle = parseMarkdownArticleHref(trimmed);
+  if (parsedArticle) {
+    return {
+      kind: 'article',
+      isExternal: parsedArticle.isExternal,
+      dirName: parsedArticle.dirName,
+      articleNum: parsedArticle.articleNum,
+      anchorId: parsedArticle.anchorId,
+      label: parsedArticle.dirName ?? parsedArticle.articleNum ?? basename,
+    };
+  }
+
+  if (decodedPath.toLowerCase().endsWith('.md')) {
+    return {
+      kind: 'unsupported_md',
+      isExternal: false,
+      dirName: null,
+      articleNum: null,
+      anchorId,
+      label: basename,
+    };
+  }
+
+  return null;
+}
+
+function buildSpaViewerHref(lawId: string | null, articleNum: string | null): string {
+  const params = new URLSearchParams();
+  if (lawId) params.set('law', lawId);
+  if (articleNum) params.set('article', articleNum);
+  const qs = params.toString();
+  return qs ? `#/viewer?${qs}` : '#/viewer';
+}
+
+function decodeBasicHtmlEntities(value: string): string {
+  return value
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>');
+}
+
+/**
+ * サニタイズ済み条文 HTML 中の相対 `.md` リンクを安全な SPA ハッシュルートへ書き換え、
+ * 元のリンクを `data-md-href` に保持する。ホバー表示や中クリックでも GitHub Pages の 404 を防ぐ。
+ */
+export function rewriteRelativeMarkdownLinksHtml(
+  sanitizedHtml: string,
+  options: RewriteLinksOptions,
+): string {
+  if (!sanitizedHtml || !sanitizedHtml.includes('<a')) {
+    return sanitizedHtml;
+  }
+
+  const rewritten = sanitizedHtml.replace(
+    /<a\b([^>]*?)\bhref=(["'])([^"']*)\2([^>]*)>/gi,
+    (fullMatch, before: string, quote: string, rawAttrHref: string, after: string) => {
+      const href = decodeBasicHtmlEntities(rawAttrHref);
+      const classified = classifyMarkdownHref(href);
+      if (!classified || classified.kind === 'anchor') {
+        return fullMatch;
+      }
+
+      let targetHref = buildSpaViewerHref(options.currentLawId, options.currentArticleNum);
+      if (classified.kind === 'article' && !classified.isExternal && classified.articleNum) {
+        targetHref = buildSpaViewerHref(options.currentLawId, classified.articleNum);
+      } else if (
+        (classified.kind === 'article' || classified.kind === 'law_index') &&
+        classified.isExternal &&
+        classified.dirName
+      ) {
+        const matchedLawId =
+          options.resolveExternalLawId?.(classified.dirName, classified.articleNum) ?? null;
+        if (matchedLawId) {
+          targetHref = buildSpaViewerHref(matchedLawId, classified.articleNum);
+        }
+      } else if (classified.kind === 'law_index' && !classified.isExternal) {
+        targetHref = buildSpaViewerHref(options.currentLawId, null);
+      } else if (classified.kind === 'definitions') {
+        const defArt = classified.anchorId
+          ? options.termToDefArticle?.get(classified.anchorId)
+          : undefined;
+        targetHref =
+          defArt && options.currentLawId
+            ? buildSpaViewerHref(options.currentLawId, defArt)
+            : '#/glossary';
+      }
+
+      const dataAttr = /\bdata-md-href=/i.test(before + after)
+        ? ''
+        : ` data-md-href="${escapeHtmlAttr(href)}"`;
+      return `<a${before}href=${quote}${escapeHtmlAttr(targetHref)}${quote}${dataAttr}${after}>`;
+    },
+  );
+
+  return DOMPurify.sanitize(rewritten, {
+    USE_PROFILES: { html: true },
+    ADD_ATTR: READER_SANITIZE_ATTRS,
+  });
 }
 
 function matchBalancedFullWidthParens(text: string): Map<number, number> {

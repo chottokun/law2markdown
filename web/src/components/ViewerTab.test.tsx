@@ -332,5 +332,76 @@ describe('ViewerTab interactive reader & yomikae', () => {
     fireEvent.click(closeBtn!);
     expect(container.querySelector('.paren-group')?.getAttribute('data-collapsed')).toBe('true');
   });
+
+  it('rewrites and intercepts ../index.md, external index.md, definitions.md, and appendix .md links without 404 hrefs', async () => {
+    const linkDetail: ArticleDetail = {
+      ...interactiveLawArticles[1],
+      law_num: '令和元年総務省令第三十号',
+      law_title: 'サンプル基本法施行規則',
+      content: [
+        '**階層文脈**: [サンプル基本法施行規則](../index.md) > 本則',
+        '',
+        '参照: [労働基準法](../../労働基準法/index.md)',
+        '',
+        '定義: [事業場](../definitions.md#事業場)',
+        '',
+        '付録: [別表第一](../appendix/table_001_別表第一.md)',
+      ].join('\n'),
+      child_anchors_json: '[]',
+      yomikae_rules_json: '[]',
+    };
+    fetchLawArticlesMock.mockResolvedValue(interactiveLawArticles);
+    fetchArticleDetailMock.mockImplementation(async (_lawId: string, artNum: string) =>
+      artNum === '2' ? linkDetail : interactiveDetail1,
+    );
+
+    const onSelectLaw = vi.fn();
+    const onSelectArticle = vi.fn();
+    const onNotify = vi.fn();
+    const { container } = render(
+      <ViewerTab
+        catalog={catalog}
+        selectedLawId="501M60000000030"
+        selectedArticleNum="2"
+        onSelectLaw={onSelectLaw}
+        onSelectArticle={onSelectArticle}
+        onOpenInGraph={vi.fn()}
+        onNotify={onNotify}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole('link', { name: 'サンプル基本法施行規則' })).toBeInTheDocument();
+    });
+
+    // No rendered anchor href should point to a relative .md file
+    const hrefs = Array.from(container.querySelectorAll('a[href]')).map(
+      (a) => a.getAttribute('href') ?? '',
+    );
+    expect(hrefs.some((h) => h.includes('.md'))).toBe(false);
+
+    // Law index link jumps to first article (art 1) from art 2
+    fireEvent.click(screen.getByRole('link', { name: 'サンプル基本法施行規則' }));
+    expect(onSelectArticle).toHaveBeenCalledWith('1');
+    expect(onNotify).toHaveBeenCalledWith('info', '法令の先頭条文へ移動しました');
+
+    // External law index link opens target law
+    fireEvent.click(screen.getByRole('link', { name: '労働基準法' }));
+    expect(onSelectLaw).toHaveBeenCalledWith('322AC0000000049', undefined);
+
+    // Definitions link opens definition preview popover
+    fireEvent.click(screen.getByRole('link', { name: '事業場' }));
+    await waitFor(() => {
+      expect(screen.getByText('定義規定「事業場」')).toBeInTheDocument();
+    });
+
+    // Unsupported appendix .md link shows informative notice
+    onNotify.mockClear();
+    fireEvent.click(screen.getByRole('link', { name: '別表第一' }));
+    expect(onNotify).toHaveBeenCalledWith(
+      'info',
+      expect.stringContaining('table_001_別表第一.md'),
+    );
+  });
 });
 
