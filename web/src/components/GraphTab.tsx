@@ -20,6 +20,9 @@ import type {
   LawCatalogEntry,
   MacroGraphData,
 } from '../lib/types';
+import { ArticleGenomeView } from './ArticleGenomeView';
+import { LawCascadeView } from './LawCascadeView';
+import { LawTreemapView } from './LawTreemapView';
 
 interface GraphTabProps {
   catalog: LawCatalogEntry[];
@@ -30,7 +33,7 @@ interface GraphTabProps {
 }
 
 type LayoutKind = 'cose' | 'concentric' | 'breadthfirst';
-type GraphMode = 'intra' | 'ego' | 'macro';
+type GraphMode = 'intra' | 'ego' | 'macro' | 'treemap' | 'genome' | 'cascade';
 
 interface SelectedNodeInfo {
   id: string;
@@ -56,6 +59,8 @@ export function GraphTab({
 
   const [graphMode, setGraphMode] = useState<GraphMode>('intra');
   const [macroShowAll, setMacroShowAll] = useState(true);
+  const isSvgMode = graphMode === 'treemap' || graphMode === 'genome' || graphMode === 'cascade';
+  const isLawLevelMode = graphMode === 'macro' || graphMode === 'cascade';
 
   const [articles, setArticles] = useState<ArticleSummary[]>([]);
   const [loading, setLoading] = useState(false);
@@ -159,7 +164,7 @@ export function GraphTab({
   }, [graphMode, selectedLawId, egoCenter?.article_num]);
 
   useEffect(() => {
-    if (graphMode !== 'macro' || macroLoaded) return;
+    if (!isLawLevelMode || macroLoaded) return;
     let cancelled = false;
     setMacroLoading(true);
     setMacroError(null);
@@ -182,7 +187,7 @@ export function GraphTab({
     return () => {
       cancelled = true;
     };
-  }, [graphMode, macroLoaded]);
+  }, [isLawLevelMode, macroLoaded]);
 
   const intraGraph = useMemo(
     () => buildLawGraphElements(articles, { hideIsolated }),
@@ -209,7 +214,7 @@ export function GraphTab({
   }, [graphMode, selectedLawId, egoCenter, lawTitleMap, articles, externalInbound]);
 
   const macroGraph = useMemo(() => {
-    if (graphMode !== 'macro' || !macroData) {
+    if (!isLawLevelMode || !macroData) {
       return {
         nodes: [],
         edges: [],
@@ -217,7 +222,7 @@ export function GraphTab({
       };
     }
     return buildMacroGraphElements(macroData, macroShowAll ? null : selectedLawId);
-  }, [graphMode, macroData, macroShowAll, selectedLawId]);
+  }, [isLawLevelMode, macroData, macroShowAll, selectedLawId]);
 
   const graph =
     graphMode === 'macro' ? macroGraph : graphMode === 'ego' ? egoGraph : intraGraph;
@@ -232,7 +237,7 @@ export function GraphTab({
   }, [catalog, selectedLawId]);
 
   const inspectorArticle = useMemo(() => {
-    if (graphMode === 'macro') return null;
+    if (isLawLevelMode) return null;
     if (
       graphMode === 'ego' &&
       selectedNodeInfo &&
@@ -241,7 +246,7 @@ export function GraphTab({
       return articles.find((a) => a.article_num === selectedNodeInfo.id) ?? egoCenter;
     }
     return graphMode === 'ego' ? egoCenter : focusedArticle;
-  }, [graphMode, selectedNodeInfo, articles, egoCenter, focusedArticle]);
+  }, [isLawLevelMode, graphMode, selectedNodeInfo, articles, egoCenter, focusedArticle]);
 
   const highlightNode = (cy: Core, node: NodeSingular) => {
     cy.elements().removeClass('faded active-node out-neighbor in-neighbor active-edge');
@@ -259,7 +264,7 @@ export function GraphTab({
 
   useEffect(() => {
     const container = containerRef.current;
-    if (!container || graph.nodes.length === 0) {
+    if (isSvgMode || !container || graph.nodes.length === 0) {
       cyRef.current?.destroy();
       cyRef.current = null;
       return;
@@ -518,7 +523,7 @@ export function GraphTab({
       cy.destroy();
       cyRef.current = null;
     };
-  }, [graph, layoutKind]);
+  }, [graph, layoutKind, isSvgMode]);
 
   const handleFocusNodeByQuery = (e: React.FormEvent) => {
     e.preventDefault();
@@ -581,9 +586,19 @@ export function GraphTab({
   };
 
   const articleNumSet = useMemo(() => new Set(articles.map((a) => a.article_num)), [articles]);
-  const effectiveLoading =
-    graphMode === 'macro' ? macroLoading : graphMode === 'ego' ? loading || egoLoading : loading;
-  const effectiveError = graphMode === 'macro' ? macroError : error;
+  const effectiveLoading = isLawLevelMode
+    ? macroLoading
+    : graphMode === 'ego'
+      ? loading || egoLoading
+      : loading;
+  const effectiveError = isLawLevelMode ? macroError : error;
+
+  const hasRenderableView =
+    graphMode === 'cascade'
+      ? Boolean(macroData && macroData.nodes.length > 0)
+      : isSvgMode
+        ? articles.length > 0
+        : graph.nodes.length > 0;
 
   return (
     <div className="graph-layout">
@@ -593,8 +608,8 @@ export function GraphTab({
             <div
               className="segmented"
               style={{
-                display: 'inline-grid',
-                gridTemplateColumns: 'repeat(3, auto)',
+                display: 'inline-flex',
+                flexWrap: 'wrap',
                 width: 'auto',
               }}
               aria-label="グラフ表示モード"
@@ -619,6 +634,27 @@ export function GraphTab({
                 onClick={() => setGraphMode('macro')}
               >
                 法令間マップ
+              </button>
+              <button
+                type="button"
+                className={graphMode === 'treemap' ? 'active' : ''}
+                onClick={() => setGraphMode('treemap')}
+              >
+                階層マップ
+              </button>
+              <button
+                type="button"
+                className={graphMode === 'genome' ? 'active' : ''}
+                onClick={() => setGraphMode('genome')}
+              >
+                条文ゲノム
+              </button>
+              <button
+                type="button"
+                className={graphMode === 'cascade' ? 'active' : ''}
+                onClick={() => setGraphMode('cascade')}
+              >
+                法体系フロー
               </button>
             </div>
 
@@ -648,89 +684,126 @@ export function GraphTab({
             </div>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
-            <select
-              className="select-box"
-              value={layoutKind}
-              onChange={(e) => setLayoutKind(e.target.value as LayoutKind)}
-            >
-              <option value="cose">力学ネットワーク (CoSE)</option>
-              <option value="concentric">ハブ中心 (同心円)</option>
-              <option value="breadthfirst">階層ツリー</option>
-            </select>
-
-            {graphMode === 'intra' && (
-              <button
-                type="button"
-                className={`chip ${hideIsolated ? 'active' : ''}`}
-                onClick={() => setHideIsolated((prev) => !prev)}
-                title="他の条文との参照関係がない孤立ノードを非表示にして描画を高速化します"
+          {!isSvgMode && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <select
+                className="select-box"
+                value={layoutKind}
+                onChange={(e) => setLayoutKind(e.target.value as LayoutKind)}
               >
-                参照ありのみ
-              </button>
-            )}
+                <option value="cose">力学ネットワーク (CoSE)</option>
+                <option value="concentric">ハブ中心 (同心円)</option>
+                <option value="breadthfirst">階層ツリー</option>
+              </select>
 
-            {graphMode === 'macro' && (
-              <button
-                type="button"
-                className={`chip ${!macroShowAll ? 'active' : ''}`}
-                onClick={() => setMacroShowAll((prev) => !prev)}
-              >
-                {macroShowAll ? '全体トップ' : '選択法令の周辺'}
-              </button>
-            )}
+              {graphMode === 'intra' && (
+                <button
+                  type="button"
+                  className={`chip ${hideIsolated ? 'active' : ''}`}
+                  onClick={() => setHideIsolated((prev) => !prev)}
+                  title="他の条文との参照関係がない孤立ノードを非表示にして描画を高速化します"
+                >
+                  参照ありのみ
+                </button>
+              )}
 
-            <form onSubmit={handleFocusNodeByQuery} style={{ display: 'flex', gap: '0.35rem' }}>
-              <div className="input-box">
-                <Search size={14} color="#94a3b8" />
-                <input
-                  type="text"
-                  placeholder={graphMode === 'macro' ? '法令名でフォーカス...' : '条文へフォーカス (例: 90)'}
-                  value={nodeSearch}
-                  onChange={(e) => setNodeSearch(e.target.value)}
-                />
+              {graphMode === 'macro' && (
+                <button
+                  type="button"
+                  className={`chip ${!macroShowAll ? 'active' : ''}`}
+                  onClick={() => setMacroShowAll((prev) => !prev)}
+                >
+                  {macroShowAll ? '全体トップ' : '選択法令の周辺'}
+                </button>
+              )}
+
+              <form onSubmit={handleFocusNodeByQuery} style={{ display: 'flex', gap: '0.35rem' }}>
+                <div className="input-box">
+                  <Search size={14} color="#94a3b8" />
+                  <input
+                    type="text"
+                    placeholder={
+                      graphMode === 'macro' ? '法令名でフォーカス...' : '条文へフォーカス (例: 90)'
+                    }
+                    value={nodeSearch}
+                    onChange={(e) => setNodeSearch(e.target.value)}
+                  />
+                </div>
+              </form>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => handleZoomBy(0.8)}
+                  title="縮小"
+                  aria-label="縮小"
+                >
+                  <ZoomOut size={14} />
+                  －
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => handleZoomBy(1.25)}
+                  title="拡大"
+                  aria-label="拡大"
+                >
+                  <ZoomIn size={14} />
+                  ＋
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => cyRef.current?.fit(undefined, 30)}
+                  title="全体表示"
+                >
+                  <Maximize2 size={14} />
+                  Fit
+                </button>
               </div>
-            </form>
-
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => handleZoomBy(0.8)}
-                title="縮小"
-                aria-label="縮小"
-              >
-                <ZoomOut size={14} />
-                －
-              </button>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => handleZoomBy(1.25)}
-                title="拡大"
-                aria-label="拡大"
-              >
-                <ZoomIn size={14} />
-                ＋
-              </button>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => cyRef.current?.fit(undefined, 30)}
-                title="全体表示"
-              >
-                <Maximize2 size={14} />
-                Fit
-              </button>
             </div>
-          </div>
+          )}
         </div>
 
         <div className="graph-canvas-wrap">
-          <div ref={containerRef} className="graph-canvas" />
+          {!isSvgMode ? (
+            <div ref={containerRef} className="graph-canvas" />
+          ) : graphMode === 'treemap' && articles.length > 0 ? (
+            <LawTreemapView
+              articles={articles}
+              selectedArticleNum={focusedArticleNum}
+              onSelectArticle={(artNum) => setFocusedArticleNum(artNum)}
+            />
+          ) : graphMode === 'genome' && articles.length > 0 ? (
+            <ArticleGenomeView
+              articles={articles}
+              focusedArticleNum={focusedArticleNum}
+              onSelectArticle={(artNum) => setFocusedArticleNum(artNum)}
+            />
+          ) : graphMode === 'cascade' && macroData && macroData.nodes.length > 0 ? (
+            <LawCascadeView
+              macroData={macroData}
+              selectedLawId={selectedLawId}
+              onSelectLawNode={(node) =>
+                setSelectedNodeInfo({
+                  id: node.lawId,
+                  label: node.lawTitle,
+                  title: node.lawTitle,
+                  hierarchy_path: `${node.lawType} ・ ${node.lawNum}`,
+                  kind: 'macro',
+                  targetLawId: node.lawId,
+                  targetArticleNum: null,
+                  inDegree: node.inWeight,
+                  outDegree: node.outWeight,
+                })
+              }
+            />
+          ) : null}
+
           {effectiveLoading && (
             <div className="graph-overlay">
-              {graphMode === 'macro'
+              {isLawLevelMode
                 ? '法令間エコシステムマップを読み込み中...'
                 : 'ネットワークデータを構築中...'}
             </div>
@@ -740,9 +813,9 @@ export function GraphTab({
               <div className="error-banner">{effectiveError}</div>
             </div>
           )}
-          {!effectiveLoading && !effectiveError && graph.nodes.length === 0 && (
+          {!effectiveLoading && !effectiveError && !hasRenderableView && (
             <div className="graph-overlay">
-              {graphMode === 'macro'
+              {isLawLevelMode
                 ? '他法令参照データが見つからないか、法令間リンクがありません（旧形式のデータセットである可能性があります）。'
                 : graphMode === 'ego'
                   ? selectedLawId
@@ -759,22 +832,40 @@ export function GraphTab({
       <aside className="graph-inspector">
         <div>
           <h3 style={{ margin: '0 0 0.5rem', fontSize: '0.95rem' }}>
-            {graphMode === 'macro'
-              ? '法令間エコシステム統計'
-              : graphMode === 'ego'
-                ? '他法令 1-hop エゴ統計'
-                : '法令グラフ統計'}
+            {graphMode === 'cascade'
+              ? '法体系カスケード統計'
+              : graphMode === 'macro'
+                ? '法令間エコシステム統計'
+                : graphMode === 'treemap'
+                  ? '階層ヒートマップ統計'
+                  : graphMode === 'genome'
+                    ? '条文ゲノム統計'
+                    : graphMode === 'ego'
+                      ? '他法令 1-hop エゴ統計'
+                      : '法令グラフ統計'}
           </h3>
           <div className="chip-row">
             <span className="chip">
-              {graphMode === 'macro' ? '法令ノード' : '条文ノード'}: {graph.stats.nodeCount}
-              {graph.stats.nodeCount < graph.stats.totalNodeCount
+              {isLawLevelMode ? '法令ノード' : '条文ノード'}:{' '}
+              {isSvgMode
+                ? isLawLevelMode
+                  ? macroData?.nodes.length ?? 0
+                  : articles.length
+                : graph.stats.nodeCount}
+              {!isSvgMode && graph.stats.nodeCount < graph.stats.totalNodeCount
                 ? ` / ${graph.stats.totalNodeCount}`
                 : ''}
             </span>
-            <span className="chip active">参照エッジ: {graph.stats.edgeCount}</span>
+            <span className="chip active">
+              参照エッジ:{' '}
+              {isSvgMode
+                ? isLawLevelMode
+                  ? macroData?.edges.length ?? 0
+                  : intraGraph.stats.edgeCount
+                : graph.stats.edgeCount}
+            </span>
           </div>
-          {graph.stats.topHub && (
+          {!isSvgMode && graph.stats.topHub && (
             <div style={{ marginTop: '0.6rem', fontSize: '0.82rem', color: '#cbd5e1' }}>
               最多被参照ハブ:{' '}
               <button
@@ -782,7 +873,7 @@ export function GraphTab({
                 className="chip amber"
                 onClick={() => {
                   const hubId = graph.stats.topHub!.article_num;
-                  if (graphMode !== 'macro') {
+                  if (!isLawLevelMode) {
                     setFocusedArticleNum(hubId);
                   }
                   const cy = cyRef.current;
@@ -803,7 +894,7 @@ export function GraphTab({
 
         <hr style={{ border: 'none', borderTop: '1px solid var(--border-subtle)', width: '100%' }} />
 
-        {graphMode === 'macro' && selectedNodeInfo ? (
+        {isLawLevelMode && selectedNodeInfo ? (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
             <div>
               <div style={{ fontSize: '0.75rem', color: '#94a3b8' }}>
@@ -933,10 +1024,10 @@ export function GraphTab({
                         className={`chip ${valid ? 'active' : ''}`}
                         disabled={!valid}
                         onClick={() => {
-                          if (!target || !cyRef.current) return;
-                          if (graphMode === 'intra') setFocusedArticleNum(target);
-                          const node = cyRef.current.getElementById(target);
-                          if (node.nonempty()) {
+                          if (!target) return;
+                          if (graphMode === 'intra' || isSvgMode) setFocusedArticleNum(target);
+                          const node = cyRef.current?.getElementById(target);
+                          if (cyRef.current && node && node.nonempty()) {
                             highlightNode(cyRef.current, node as NodeSingular);
                           }
                         }}
@@ -967,10 +1058,10 @@ export function GraphTab({
                         className={`chip ${valid ? 'amber' : ''}`}
                         disabled={!valid}
                         onClick={() => {
-                          if (!target || !cyRef.current) return;
-                          if (graphMode === 'intra') setFocusedArticleNum(target);
-                          const node = cyRef.current.getElementById(target);
-                          if (node.nonempty()) {
+                          if (!target) return;
+                          if (graphMode === 'intra' || isSvgMode) setFocusedArticleNum(target);
+                          const node = cyRef.current?.getElementById(target);
+                          if (cyRef.current && node && node.nonempty()) {
                             highlightNode(cyRef.current, node as NodeSingular);
                           }
                         }}
@@ -1035,12 +1126,16 @@ export function GraphTab({
           </div>
         ) : (
           <div className="empty-state" style={{ padding: '1rem 0' }}>
-            グラフ上のノードをクリックすると、{graphMode === 'macro' ? '法令情報・リンク統計' : '条文リンク・トレーサー'}が表示されます。
+            {isLawLevelMode
+              ? '法令ノードをクリックすると、法令情報・リンク統計が表示されます。'
+              : 'グラフまたはタイル・バーをクリックすると、条文リンク・トレーサーが表示されます。'}
             <br />
             <span style={{ fontSize: '0.76rem', color: '#64748b' }}>
               {graphMode === 'ego'
                 ? '青 = 自法令 / 琥珀 = 他法令参照先 / 緑 = 他法令被参照元'
-                : '青 = 参照先 / 琥珀 = 被参照元'}
+                : graphMode === 'cascade'
+                  ? '左→右: 憲法 / 法律 / 政令・勅令 / 府省令 / 規則'
+                  : '青 = 参照先 / 琥珀 = 被参照元'}
             </span>
           </div>
         )}
