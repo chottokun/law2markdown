@@ -1,12 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildFallbackComplexityMetrics,
   classifyLawTypeFromLawNum,
   computeLawTypeDistribution,
   deduplicateLawCatalog,
   deduplicateLawRanking,
   getBaseLawKey,
+  parsePromulgationYearFromLawNum,
 } from './analyticsHelpers';
-import type { LawCatalogEntry } from './types';
+import type { LawCatalogEntry, MacroGraphData } from './types';
 
 describe('getBaseLawKey', () => {
   it('extracts base e-Gov law ID prefix before the effective-date suffix', () => {
@@ -96,5 +98,65 @@ describe('classifyLawTypeFromLawNum & computeLawTypeDistribution', () => {
     const map = new Map(dist.map((d) => [d.lawType, d.count]));
     expect(map.get('法律')).toBe(1);
     expect(map.get('政令')).toBe(1);
+  });
+});
+
+describe('parsePromulgationYearFromLawNum & buildFallbackComplexityMetrics', () => {
+  it('parses Japanese era years including 元年 and numeric digits', () => {
+    expect(parsePromulgationYearFromLawNum('明治二十九年法律第八十九号')).toBe(1896);
+    expect(parsePromulgationYearFromLawNum('大正十一年法律第一号')).toBe(1922);
+    expect(parsePromulgationYearFromLawNum('昭和二十一年憲法')).toBe(1946);
+    expect(parsePromulgationYearFromLawNum('平成十七年法律第八十六号')).toBe(2005);
+    expect(parsePromulgationYearFromLawNum('令和元年法律第一号')).toBe(2019);
+    expect(parsePromulgationYearFromLawNum('令和6年政令第10号')).toBe(2024);
+    expect(parsePromulgationYearFromLawNum('不明な形式')).toBeNull();
+  });
+
+  it('builds fallback metrics with macro weights and null Parquet-only fields', () => {
+    const catalog: LawCatalogEntry[] = [
+      {
+        law_id: '129AC0000000089_20250401',
+        law_num: '明治二十九年法律第八十九号',
+        law_title: '民法',
+        article_count: 1050,
+      },
+      {
+        law_id: '501M60000000001',
+        law_num: '令和元年総務省令第一号',
+        law_title: 'サンプル省令',
+        article_count: 20,
+      },
+    ];
+    const macro: MacroGraphData = {
+      nodes: [
+        {
+          law_id: '129AC0000000089_20250401',
+          law_title: '民法',
+          law_num: '明治二十九年法律第八十九号',
+          law_type: '法律',
+          article_count: 1050,
+          in_weight: 500,
+          out_weight: 10,
+        },
+      ],
+      edges: [],
+    };
+    const metrics = buildFallbackComplexityMetrics(catalog, macro, 10);
+    expect(metrics).toHaveLength(2);
+    expect(metrics[0]).toMatchObject({
+      law_title: '民法',
+      law_type: '法律',
+      year: 1896,
+      in_weight: 500,
+      out_weight: 10,
+      branch_rate: null,
+      avg_chars: null,
+    });
+    expect(metrics[1]).toMatchObject({
+      law_title: 'サンプル省令',
+      law_type: '府省令',
+      year: 2019,
+      in_weight: 0,
+    });
   });
 });
