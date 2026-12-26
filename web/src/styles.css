@@ -1417,5 +1417,33 @@ textarea {
   gap: 0.25rem;
 }
 
+/* Law Complexity Bubble Map */
+.bubble-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  margin-bottom: 0.8rem;
+}
+
+.bubble-axis-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+}
+
+.bubble-axis-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+}
+
+.bubble-chart-wrap {
+  height: 360px;
+}
+
+
 
 

@@ -2,33 +2,120 @@ import {
   ArcElement,
   BarController,
   BarElement,
+  BubbleController,
   CategoryScale,
   Chart,
   type ChartConfiguration,
   type ChartType,
+  type DefaultDataPoint,
   DoughnutController,
   Legend,
   LinearScale,
+  PointElement,
   Tooltip,
 } from 'chart.js';
-import { BarChart3, Download, Play, Table2, Terminal } from 'lucide-react';
+import { BarChart3, Download, Play, Sparkles, Table2, Terminal } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { computeLawTypeDistribution } from '../lib/analyticsHelpers';
+import { computeLawTypeDistribution, LAW_TYPE_ORDER } from '../lib/analyticsHelpers';
 import { SQL_PRESETS } from '../lib/constants';
-import { fetchAnalyticsSummary, runSandboxSql } from '../lib/queries';
+import {
+  enrichComplexityMetricsWithDuckDb,
+  fetchAnalyticsSummary,
+  fetchLawComplexityMetrics,
+  runSandboxSql,
+} from '../lib/queries';
 import { rowsToCsv } from '../lib/sqlSafety';
-import type { AnalyticsSummary, LawCatalogEntry, SqlQueryResult } from '../lib/types';
+import type {
+  AnalyticsSummary,
+  LawCatalogEntry,
+  LawComplexityMetric,
+  SqlQueryResult,
+} from '../lib/types';
 
 Chart.register(
   BarController,
+  BubbleController,
   DoughnutController,
   CategoryScale,
   LinearScale,
   BarElement,
+  PointElement,
   ArcElement,
   Tooltip,
   Legend,
 );
+
+type BubbleXKey = 'year' | 'article_count' | 'out_weight' | 'avg_chars';
+type BubbleYKey =
+  | 'branch_rate'
+  | 'in_weight'
+  | 'avg_chars'
+  | 'max_bracket_depth'
+  | 'article_count'
+  | 'yomikae_count';
+type BubbleSizeKey = 'article_count' | 'in_weight' | 'out_weight' | 'term_count';
+
+interface BubbleDatum {
+  x: number;
+  y: number;
+  r: number;
+  law: LawComplexityMetric;
+}
+
+const BUBBLE_X_OPTIONS: { key: BubbleXKey; label: string; unit: string }[] = [
+  { key: 'year', label: '公布年', unit: '年' },
+  { key: 'article_count', label: '条文数', unit: '条' },
+  { key: 'out_weight', label: '他法令参照数', unit: '件' },
+  { key: 'avg_chars', label: '平均文字数', unit: '字' },
+];
+
+const BUBBLE_Y_OPTIONS: { key: BubbleYKey; label: string; unit: string; needsDetail?: boolean; needsBracket?: boolean }[] = [
+  { key: 'branch_rate', label: '枝番率', unit: '%', needsDetail: true },
+  { key: 'in_weight', label: '他法令被参照数', unit: '件' },
+  { key: 'avg_chars', label: '平均文字数', unit: '字', needsDetail: true },
+  { key: 'max_bracket_depth', label: '最大括弧深さ', unit: '重', needsBracket: true },
+  { key: 'article_count', label: '条文数', unit: '条' },
+  { key: 'yomikae_count', label: '読替え件数', unit: '件', needsDetail: true },
+];
+
+const BUBBLE_SIZE_OPTIONS: { key: BubbleSizeKey; label: string; unit: string; needsDetail?: boolean }[] = [
+  { key: 'article_count', label: '条文数', unit: '条' },
+  { key: 'in_weight', label: '他法令被参照数', unit: '件' },
+  { key: 'out_weight', label: '他法令参照数', unit: '件' },
+  { key: 'term_count', label: '定義用語数', unit: '語', needsDetail: true },
+];
+
+const LAW_TYPE_COLORS: Record<string, { fill: string; stroke: string }> = {
+  憲法: { fill: 'rgba(244, 63, 94, 0.58)', stroke: '#f43f5e' },
+  法律: { fill: 'rgba(56, 189, 248, 0.55)', stroke: '#38bdf8' },
+  政令: { fill: 'rgba(245, 158, 11, 0.58)', stroke: '#f59e0b' },
+  勅令: { fill: 'rgba(148, 163, 184, 0.55)', stroke: '#94a3b8' },
+  府省令: { fill: 'rgba(16, 185, 129, 0.55)', stroke: '#10b981' },
+  規則: { fill: 'rgba(167, 139, 250, 0.58)', stroke: '#a78bfa' },
+  その他: { fill: 'rgba(100, 116, 139, 0.55)', stroke: '#64748b' },
+};
+
+const BUBBLE_PRESETS: {
+  id: string;
+  label: string;
+  x: BubbleXKey;
+  y: BubbleYKey;
+  size: BubbleSizeKey;
+  needsDetail?: boolean;
+}[] = [
+  { id: 'hist-impact', label: '歴史 × 影響力', x: 'year', y: 'in_weight', size: 'article_count' },
+  { id: 'hist-branch', label: '歴史 × 枝番率', x: 'year', y: 'branch_rate', size: 'article_count', needsDetail: true },
+  { id: 'scale-chars', label: '規模 × 平均文字数', x: 'article_count', y: 'avg_chars', size: 'in_weight', needsDetail: true },
+  { id: 'scale-ext', label: '規模 × 他法令参照', x: 'article_count', y: 'in_weight', size: 'out_weight' },
+];
+
+function getMetricNumber(
+  law: LawComplexityMetric,
+  key: BubbleXKey | BubbleYKey | BubbleSizeKey,
+): number | null {
+  const raw = law[key];
+  return typeof raw === 'number' && Number.isFinite(raw) ? raw : null;
+}
 
 interface AnalyticsTabProps {
   catalog?: LawCatalogEntry[];
@@ -48,9 +135,9 @@ function triggerDownload(filename: string, mimeType: string, content: string) {
   URL.revokeObjectURL(url);
 }
 
-function createSafeChart<TType extends ChartType>(
+function createSafeChart<TType extends ChartType, TData = DefaultDataPoint<TType>>(
   canvas: HTMLCanvasElement | null,
-  config: ChartConfiguration<TType>,
+  config: ChartConfiguration<TType, TData>,
 ): Chart | null {
   if (!canvas) return null;
   try {
@@ -69,6 +156,14 @@ export function AnalyticsTab({
 }: AnalyticsTabProps) {
   const [summary, setSummary] = useState<AnalyticsSummary | null>(null);
   const [loadingSummary, setLoadingSummary] = useState(true);
+  const [complexityMetrics, setComplexityMetrics] = useState<LawComplexityMetric[]>([]);
+  const [enrichingComplexity, setEnrichingComplexity] = useState(false);
+
+  const [bubbleX, setBubbleX] = useState<BubbleXKey>('year');
+  const [bubbleY, setBubbleY] = useState<BubbleYKey>('in_weight');
+  const [bubbleSize, setBubbleSize] = useState<BubbleSizeKey>('article_count');
+  const [bubbleLawType, setBubbleLawType] = useState<string>('all');
+  const userChangedYRef = useRef(false);
 
   const [sqlText, setSqlText] = useState(SQL_PRESETS[0].sql);
   const [sqlResult, setSqlResult] = useState<SqlQueryResult | null>(null);
@@ -81,11 +176,24 @@ export function AnalyticsTab({
   const topArticlesCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const topTermsCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const externalInboundCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const bubbleCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const sqlChartCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
     let cancelled = false;
     setLoadingSummary(true);
+    fetchLawComplexityMetrics()
+      .then((metrics) => {
+        if (cancelled) return;
+        setComplexityMetrics(metrics);
+        if (!userChangedYRef.current && metrics.some((m) => m.branch_rate !== null)) {
+          setBubbleY('branch_rate');
+        }
+      })
+      .catch(() => {
+        // Non-fatal: overview KPIs/charts still render without complexity metrics.
+      });
+
     fetchAnalyticsSummary()
       .then((res) => {
         if (!cancelled) {
@@ -103,6 +211,87 @@ export function AnalyticsTab({
       cancelled = true;
     };
   }, []);
+
+  const hasDetailedMetrics = useMemo(
+    () => complexityMetrics.some((m) => m.branch_rate !== null),
+    [complexityMetrics],
+  );
+  const hasBracketDepth = useMemo(
+    () => complexityMetrics.some((m) => m.max_bracket_depth !== null),
+    [complexityMetrics],
+  );
+
+  const bubbleDatasets = useMemo(() => {
+    const filtered = complexityMetrics.filter((law) => {
+      if (bubbleLawType !== 'all' && law.law_type !== bubbleLawType) return false;
+      const x = getMetricNumber(law, bubbleX);
+      const y = getMetricNumber(law, bubbleY);
+      return x !== null && y !== null;
+    });
+
+    const maxSizeVal = Math.max(
+      1,
+      ...filtered.map((law) => getMetricNumber(law, bubbleSize) ?? law.article_count),
+    );
+
+    const byType = new Map<string, BubbleDatum[]>();
+    for (const law of filtered) {
+      const x = getMetricNumber(law, bubbleX)!;
+      const y = getMetricNumber(law, bubbleY)!;
+      const sizeRaw = getMetricNumber(law, bubbleSize) ?? law.article_count;
+      const r = Math.max(4.5, Math.min(24, 4.5 + Math.sqrt(Math.max(0, sizeRaw) / maxSizeVal) * 19.5));
+      const list = byType.get(law.law_type) ?? [];
+      list.push({ x, y, r, law });
+      byType.set(law.law_type, list);
+    }
+
+    const orderedTypes = [
+      ...LAW_TYPE_ORDER.filter((t) => byType.has(t)),
+      ...Array.from(byType.keys()).filter((t) => !(LAW_TYPE_ORDER as readonly string[]).includes(t)),
+    ];
+
+    return orderedTypes.map((lawType) => {
+      const palette = LAW_TYPE_COLORS[lawType] ?? LAW_TYPE_COLORS.その他;
+      return {
+        label: lawType,
+        data: byType.get(lawType)!,
+        backgroundColor: palette.fill,
+        borderColor: palette.stroke,
+        borderWidth: 1.2,
+        hoverBorderColor: '#ffffff',
+        hoverBorderWidth: 2,
+      };
+    });
+  }, [complexityMetrics, bubbleLawType, bubbleX, bubbleY, bubbleSize]);
+
+  const topYOutliers = useMemo(() => {
+    return complexityMetrics
+      .filter((law) => {
+        if (bubbleLawType !== 'all' && law.law_type !== bubbleLawType) return false;
+        return getMetricNumber(law, bubbleX) !== null && getMetricNumber(law, bubbleY) !== null;
+      })
+      .sort((a, b) => (getMetricNumber(b, bubbleY) ?? 0) - (getMetricNumber(a, bubbleY) ?? 0))
+      .slice(0, 5);
+  }, [complexityMetrics, bubbleLawType, bubbleX, bubbleY]);
+
+  const handleEnrichComplexity = async () => {
+    setEnrichingComplexity(true);
+    try {
+      const enriched = await enrichComplexityMetricsWithDuckDb(complexityMetrics);
+      setComplexityMetrics(enriched);
+      if (!userChangedYRef.current && enriched.some((m) => m.branch_rate !== null)) {
+        setBubbleY('branch_rate');
+      }
+      onNotify('success', 'DuckDB で枝番率・平均文字数・定義用語数を補完集計しました');
+    } catch (err) {
+      onNotify(
+        'error',
+        err instanceof Error ? err.message : '複雑度指標の追加集計に失敗しました',
+      );
+    } finally {
+      setEnrichingComplexity(false);
+    }
+  };
 
   const lawTypeDist = useMemo(() => {
     const dist =
@@ -301,6 +490,80 @@ export function AnalyticsTab({
     };
   }, [loadingSummary, summary, lawTypeDist]);
 
+  // 法令複雑度バブルマップ描画
+  useEffect(() => {
+    if (loadingSummary || !summary || !bubbleCanvasRef.current || bubbleDatasets.length === 0) {
+      return;
+    }
+    const xMeta = BUBBLE_X_OPTIONS.find((o) => o.key === bubbleX) ?? BUBBLE_X_OPTIONS[0];
+    const yMeta = BUBBLE_Y_OPTIONS.find((o) => o.key === bubbleY) ?? BUBBLE_Y_OPTIONS[1];
+    const sMeta = BUBBLE_SIZE_OPTIONS.find((o) => o.key === bubbleSize) ?? BUBBLE_SIZE_OPTIONS[0];
+
+    const chart = createSafeChart<'bubble', BubbleDatum[]>(bubbleCanvasRef.current, {
+      type: 'bubble',
+      data: {
+        datasets: bubbleDatasets,
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        onClick: (_evt, elements) => {
+          if (elements.length === 0) return;
+          const hit = elements[0];
+          const ds = bubbleDatasets[hit.datasetIndex];
+          const datum = ds?.data[hit.index];
+          if (datum?.law.law_id) {
+            onOpenLawInViewer(datum.law.law_id);
+          }
+        },
+        plugins: {
+          legend: {
+            position: 'top',
+            labels: { color: '#cbd5e1', boxWidth: 10, padding: 12 },
+          },
+          tooltip: {
+            callbacks: {
+              title: (items) => {
+                const raw = items[0]?.raw as BubbleDatum | undefined;
+                return raw ? raw.law.law_title : '';
+              },
+              label: (ctx) => {
+                const raw = ctx.raw as BubbleDatum | undefined;
+                if (!raw) return '';
+                const sVal = getMetricNumber(raw.law, bubbleSize) ?? raw.law.article_count;
+                return [
+                  `${raw.law.law_type}・${raw.law.law_num}`,
+                  `${xMeta.label}: ${raw.x.toLocaleString()}${xMeta.unit}`,
+                  `${yMeta.label}: ${raw.y.toLocaleString()}${yMeta.unit}`,
+                  `サイズ (${sMeta.label}): ${sVal.toLocaleString()}${sMeta.unit}`,
+                ];
+              },
+            },
+          },
+        },
+        scales: {
+          x: {
+            title: { display: true, text: `${xMeta.label} (${xMeta.unit})`, color: '#cbd5e1' },
+            ticks: {
+              color: '#94a3b8',
+              callback: (v) => (bubbleX === 'year' ? String(v) : Number(v).toLocaleString()),
+            },
+            grid: { color: 'rgba(148,163,184,0.12)' },
+          },
+          y: {
+            title: { display: true, text: `${yMeta.label} (${yMeta.unit})`, color: '#cbd5e1' },
+            ticks: { color: '#94a3b8' },
+            grid: { color: 'rgba(148,163,184,0.12)' },
+          },
+        },
+      },
+    });
+
+    return () => {
+      chart?.destroy();
+    };
+  }, [loadingSummary, summary, bubbleDatasets, bubbleX, bubbleY, bubbleSize]);
+
   const sqlChartSpec = useMemo(() => {
     if (!sqlResult || sqlResult.rows.length < 2 || sqlResult.rows.length > 50) {
       return null;
@@ -390,6 +653,7 @@ export function AnalyticsTab({
 
   const hasLawIdCol = sqlResult?.columns.includes('law_id') ?? false;
   const hasArticleNumCol = sqlResult?.columns.includes('article_num') ?? false;
+  const activeYMeta = BUBBLE_Y_OPTIONS.find((o) => o.key === bubbleY) ?? BUBBLE_Y_OPTIONS[1];
 
   return (
     <div className="analytics-scroll">
@@ -472,6 +736,174 @@ export function AnalyticsTab({
                 </div>
               )}
             </div>
+
+            {complexityMetrics.length > 0 && (
+              <section className="panel-card" aria-label="日本法令 複雑度バブルマップ">
+                <h3>
+                  <span>日本法令 複雑度バブルマップ（主要 {complexityMetrics.length} 法令）</span>
+                  <span style={{ fontSize: '0.74rem', color: '#94a3b8' }}>
+                    バブルクリックで条文ビューワーを開く
+                  </span>
+                </h3>
+
+                <div className="bubble-controls">
+                  <div className="chip-row" role="group" aria-label="複雑度プリセット">
+                    {BUBBLE_PRESETS.map((preset) => {
+                      const disabled = Boolean(preset.needsDetail && !hasDetailedMetrics);
+                      const isActive =
+                        bubbleX === preset.x && bubbleY === preset.y && bubbleSize === preset.size;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          className={`chip ${isActive ? 'active' : ''}`}
+                          disabled={disabled}
+                          title={disabled ? '先に「DuckDB で枝番率・文字数を追加集計」を実行してください' : preset.label}
+                          onClick={() => {
+                            userChangedYRef.current = true;
+                            setBubbleX(preset.x);
+                            setBubbleY(preset.y);
+                            setBubbleSize(preset.size);
+                          }}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="bubble-axis-bar">
+                    <label className="bubble-axis-label">
+                      X軸
+                      <select
+                        className="select-box"
+                        aria-label="バブルマップX軸"
+                        value={bubbleX}
+                        onChange={(e) => setBubbleX(e.target.value as BubbleXKey)}
+                      >
+                        {BUBBLE_X_OPTIONS.map((opt) => (
+                          <option
+                            key={opt.key}
+                            value={opt.key}
+                            disabled={opt.key === 'avg_chars' && !hasDetailedMetrics}
+                          >
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="bubble-axis-label">
+                      Y軸
+                      <select
+                        className="select-box"
+                        aria-label="バブルマップY軸"
+                        value={bubbleY}
+                        onChange={(e) => {
+                          userChangedYRef.current = true;
+                          setBubbleY(e.target.value as BubbleYKey);
+                        }}
+                      >
+                        {BUBBLE_Y_OPTIONS.map((opt) => (
+                          <option
+                            key={opt.key}
+                            value={opt.key}
+                            disabled={
+                              Boolean(opt.needsDetail && !hasDetailedMetrics) ||
+                              Boolean(opt.needsBracket && !hasBracketDepth)
+                            }
+                          >
+                            {opt.label}
+                            {opt.needsBracket && !hasBracketDepth ? ' (次回ビルド対応)' : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="bubble-axis-label">
+                      サイズ
+                      <select
+                        className="select-box"
+                        aria-label="バブルマップサイズ"
+                        value={bubbleSize}
+                        onChange={(e) => setBubbleSize(e.target.value as BubbleSizeKey)}
+                      >
+                        {BUBBLE_SIZE_OPTIONS.map((opt) => (
+                          <option
+                            key={opt.key}
+                            value={opt.key}
+                            disabled={Boolean(opt.needsDetail && !hasDetailedMetrics)}
+                          >
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="bubble-axis-label">
+                      種別
+                      <select
+                        className="select-box"
+                        aria-label="バブルマップ法令種別"
+                        value={bubbleLawType}
+                        onChange={(e) => setBubbleLawType(e.target.value)}
+                      >
+                        <option value="all">すべて</option>
+                        {LAW_TYPE_ORDER.map((t) => (
+                          <option key={t} value={t}>
+                            {t}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    {!hasDetailedMetrics && (
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={enrichingComplexity}
+                        onClick={() => void handleEnrichComplexity()}
+                      >
+                        <Sparkles size={14} />
+                        {enrichingComplexity
+                          ? '集計中...'
+                          : 'DuckDB で枝番率・文字数を追加集計'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {bubbleDatasets.length === 0 ? (
+                  <div className="empty-state" style={{ padding: '2rem 0' }}>
+                    現在の軸・種別フィルタに該当するデータがありません。
+                  </div>
+                ) : (
+                  <div className="chart-wrap bubble-chart-wrap">
+                    <canvas ref={bubbleCanvasRef} />
+                  </div>
+                )}
+
+                {topYOutliers.length > 0 && (
+                  <div style={{ marginTop: '0.8rem' }}>
+                    <div style={{ fontSize: '0.76rem', color: '#94a3b8', marginBottom: '0.35rem' }}>
+                      Y軸（{activeYMeta.label}）上位 5 法令（クリックで開く）
+                    </div>
+                    <div className="chip-row">
+                      {topYOutliers.map((law) => {
+                        const yVal = getMetricNumber(law, bubbleY) ?? 0;
+                        return (
+                          <button
+                            key={law.law_id}
+                            type="button"
+                            className="chip"
+                            onClick={() => onOpenLawInViewer(law.law_id)}
+                          >
+                            {law.law_title} ({yVal.toLocaleString()}
+                            {activeYMeta.unit})
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </section>
+            )}
           </>
         )}
 
