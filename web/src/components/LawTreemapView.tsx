@@ -103,6 +103,7 @@ export function LawTreemapView({
           aria-label="法令階層 Treemap ヒートマップ"
         >
           {!layout.isChapterAggregated &&
+            !chapterFilter &&
             layout.chapters.map((ch) => (
               <g key={`frame-${ch.label}`}>
                 <rect
