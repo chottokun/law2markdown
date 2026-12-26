@@ -2,9 +2,11 @@ import { describe, expect, it } from 'vitest';
 import {
   analyzeLegalStructure,
   annotateDefinedTermsHtml,
+  classifyMarkdownHref,
   enhanceLegalStructureHtml,
   parseChildAnchors,
   parseMarkdownArticleHref,
+  rewriteRelativeMarkdownLinksHtml,
 } from './readerEnhancer';
 
 describe('parseChildAnchors', () => {
@@ -144,5 +146,87 @@ describe('analyzeLegalStructure & enhanceLegalStructureHtml', () => {
     });
     expect(unbalanced).toContain('閉じていない（括弧');
     expect(unbalanced).not.toContain('<script');
+  });
+});
+
+describe('classifyMarkdownHref & rewriteRelativeMarkdownLinksHtml', () => {
+  it('classifies law_index, definitions, article, unsupported_md, and ignores external URLs and SPA routes', () => {
+    expect(classifyMarkdownHref('../index.md')).toEqual({
+      kind: 'law_index',
+      isExternal: false,
+      dirName: null,
+      articleNum: null,
+      anchorId: null,
+      label: 'index.md',
+    });
+    expect(classifyMarkdownHref('../../労働基準法/index.md')).toEqual({
+      kind: 'law_index',
+      isExternal: true,
+      dirName: '労働基準法',
+      articleNum: null,
+      anchorId: null,
+      label: '労働基準法',
+    });
+    expect(classifyMarkdownHref('../../%E5%8A%B4%E5%83%8D%E5%9F%BA%E6%BA%96%E6%B3%95/index.md')).toEqual({
+      kind: 'law_index',
+      isExternal: true,
+      dirName: '労働基準法',
+      articleNum: null,
+      anchorId: null,
+      label: '労働基準法',
+    });
+    expect(classifyMarkdownHref('../definitions.md#%E5%8A%B4%E5%83%8D%E8%80%85')).toEqual({
+      kind: 'definitions',
+      isExternal: false,
+      dirName: null,
+      articleNum: null,
+      anchorId: '労働者',
+      label: '労働者',
+    });
+    expect(classifyMarkdownHref('../appendix/table_001_別表第一.md')).toEqual({
+      kind: 'unsupported_md',
+      isExternal: false,
+      dirName: null,
+      articleNum: null,
+      anchorId: null,
+      label: 'table_001_別表第一.md',
+    });
+    expect(classifyMarkdownHref('./art_002_第二条.md#p2')).toEqual({
+      kind: 'article',
+      isExternal: false,
+      dirName: null,
+      articleNum: '2',
+      anchorId: 'p2',
+      label: '2',
+    });
+    expect(classifyMarkdownHref('https://laws.e-gov.go.jp/document')).toBeNull();
+    expect(classifyMarkdownHref('#/viewer?law=X')).toBeNull();
+  });
+
+  it('rewrites relative .md hrefs to SPA hash routes while preserving data-md-href, id anchors, and https links', () => {
+    const html = [
+      '<p><a id="p1"></a><strong>階層文脈</strong>: <a href="../index.md">日本国憲法</a></p>',
+      '<p><a href="./art_002_第二条.md#p2">第二条</a></p>',
+      '<p><a href="../../%E5%8A%B4%E5%83%8D%E5%9F%BA%E6%BA%96%E6%B3%95/index.md">労働基準法</a></p>',
+      '<p><a href="../definitions.md#%E4%BA%8B%E6%A5%AD%E5%A0%B4">事業場</a></p>',
+      '<p><a href="../appendix/table_001_%E5%88%A5%E8%A1%A8%E7%AC%AC%E4%B8%80.md">別表第一</a></p>',
+      '<p><a href="https://laws.e-gov.go.jp/document">e-Gov</a></p>',
+    ].join('');
+
+    const out = rewriteRelativeMarkdownLinksHtml(html, {
+      currentLawId: '321CONSTITUTION',
+      currentArticleNum: '1',
+      resolveExternalLawId: (dir) => (dir === '労働基準法' ? '322AC0000000049' : null),
+      termToDefArticle: new Map([['事業場', '9']]),
+    });
+
+    expect(out).not.toMatch(/\shref="[^"]*\.md/);
+    expect(out).toContain('<a id="p1"></a>');
+    expect(out).toContain('href="#/viewer?law=321CONSTITUTION"');
+    expect(out).toContain('data-md-href="../index.md"');
+    expect(out).toContain('href="#/viewer?law=321CONSTITUTION&amp;article=2"');
+    expect(out).toContain('href="#/viewer?law=322AC0000000049"');
+    expect(out).toContain('href="#/viewer?law=321CONSTITUTION&amp;article=9"');
+    expect(out).toContain('href="https://laws.e-gov.go.jp/document"');
   });
 });
