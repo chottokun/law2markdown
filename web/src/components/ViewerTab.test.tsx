@@ -277,5 +277,60 @@ describe('ViewerTab interactive reader & yomikae', () => {
     fireEvent.click(screen.getByRole('button', { name: '行差分' }));
     expect(container.querySelectorAll('.diff-line').length).toBeGreaterThan(0);
   });
+
+  it('toggles structure highlighting and parenthesis collapse with per-pill expand/collapse', async () => {
+    const complexDetail: ArticleDetail = {
+      ...interactiveLawArticles[0],
+      law_num: '令和元年総務省令第三十号',
+      law_title: 'サンプル基本法施行規則',
+      content:
+        '<a id="p1"></a>第1項 事業場は、基準（前条の規定（政令で定めるもの）により算出したもの）に適合しなければならない。ただし、災害その他やむを得ない事由があるときは、この限りでない。',
+      child_anchors_json: '[]',
+      yomikae_rules_json: '[]',
+    };
+    fetchLawArticlesMock.mockResolvedValue(interactiveLawArticles);
+    fetchArticleDetailMock.mockResolvedValue(complexDetail);
+
+    const { container } = render(
+      <ViewerTab
+        catalog={catalog}
+        selectedLawId="501M60000000030"
+        selectedArticleNum="1"
+        onSelectLaw={vi.fn()}
+        onSelectArticle={vi.fn()}
+        onOpenInGraph={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '構造ハイライト' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: '括弧を畳む' })).toBeInTheDocument();
+    });
+
+    expect(screen.getByText('括弧最大 2 重')).toBeInTheDocument();
+    expect(screen.getByText('ただし書 1 件')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '構造ハイライト' }));
+    expect(container.querySelector('.proviso-badge')?.textContent).toBe('ただし書');
+    expect(container.querySelector('.paren-depth.paren-d2')).not.toBeNull();
+    expect(container.querySelector('.paren-group')?.getAttribute('data-collapsed')).toBe('false');
+
+    fireEvent.click(screen.getByRole('button', { name: '括弧を畳む' }));
+    expect(container.querySelector('.paren-group')?.getAttribute('data-collapsed')).toBe('true');
+
+    // Expand the individual collapsed group via its pill button
+    const pill = container.querySelector<HTMLButtonElement>('.paren-pill');
+    expect(pill).not.toBeNull();
+    fireEvent.click(pill!);
+    expect(container.querySelector('.paren-group')?.getAttribute('data-collapsed')).toBe('false');
+    expect(pill?.getAttribute('aria-expanded')).toBe('true');
+
+    // Collapse it again via the close button inside paren-content
+    const closeBtn = container.querySelector<HTMLButtonElement>('.paren-close-btn');
+    expect(closeBtn).not.toBeNull();
+    fireEvent.click(closeBtn!);
+    expect(container.querySelector('.paren-group')?.getAttribute('data-collapsed')).toBe('true');
+  });
 });
 

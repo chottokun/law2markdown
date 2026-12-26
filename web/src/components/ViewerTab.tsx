@@ -1,9 +1,11 @@
 import {
   BookOpen,
+  Braces,
   ChevronDown,
   ChevronRight,
   Copy,
   Eye,
+  FoldVertical,
   GitCompare,
   Highlighter,
   ListTree,
@@ -18,7 +20,9 @@ import { parseExternalReference, parseRefArticleKey } from '../lib/graphBuilder'
 import { buildHierarchyTree, type HierarchyNode } from '../lib/hierarchyTree';
 import { fetchArticleDetail, fetchLawArticles, searchArticles } from '../lib/queries';
 import {
+  analyzeLegalStructure,
   annotateDefinedTermsHtml,
+  enhanceLegalStructureHtml,
   parseChildAnchors,
   parseMarkdownArticleHref,
 } from '../lib/readerEnhancer';
@@ -129,6 +133,8 @@ export function ViewerTab({
 
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set(['本則']));
   const [highlightTerms, setHighlightTerms] = useState(true);
+  const [highlightStructure, setHighlightStructure] = useState(false);
+  const [collapseParens, setCollapseParens] = useState(false);
   const [pendingAnchorId, setPendingAnchorId] = useState<string | null>(null);
   const readerBodyRef = useRef<HTMLDivElement | null>(null);
   const previewCacheRef = useRef<Map<string, ArticleDetail | null>>(new Map());
@@ -205,6 +211,11 @@ export function ViewerTab({
   const childAnchors = useMemo(
     () => parseChildAnchors(detail?.child_anchors_json),
     [detail?.child_anchors_json],
+  );
+
+  const structureStats = useMemo(
+    () => (detail ? analyzeLegalStructure(detail.content) : null),
+    [detail],
   );
 
   const yomikaeGroups = useMemo(
@@ -516,16 +527,43 @@ export function ViewerTab({
   // DOMPurify.sanitize() によるサニタイズ済み HTML のみを生成
   const sanitizedHtml = useMemo(() => {
     if (!detail) return '';
-    const baseHtml = renderSafeMarkdown(detail.content);
-    if (!highlightTerms || lawDefinedTermMap.size === 0) {
-      return baseHtml;
+    let html = renderSafeMarkdown(detail.content);
+    if (highlightStructure || collapseParens) {
+      html = enhanceLegalStructureHtml(html, {
+        highlightParens: highlightStructure,
+        collapseParens,
+        highlightProviso: highlightStructure,
+      });
     }
-    return annotateDefinedTermsHtml(baseHtml, lawDefinedTermMap);
-  }, [detail, highlightTerms, lawDefinedTermMap]);
+    if (highlightTerms && lawDefinedTermMap.size > 0) {
+      html = annotateDefinedTermsHtml(html, lawDefinedTermMap);
+    }
+    return html;
+  }, [detail, highlightTerms, highlightStructure, collapseParens, lawDefinedTermMap]);
 
   const handleReaderBodyClick = (e: React.MouseEvent<HTMLDivElement>) => {
     const targetEl = e.target as HTMLElement | null;
     if (!targetEl) return;
+
+    const toggleBtn = targetEl.closest<HTMLElement>('[data-paren-toggle]');
+    if (toggleBtn) {
+      const parenId = toggleBtn.getAttribute('data-paren-toggle');
+      const root = readerBodyRef.current;
+      if (parenId && root) {
+        const group = Array.from(root.querySelectorAll<HTMLElement>('.paren-group')).find(
+          (el) => el.getAttribute('data-paren-id') === parenId,
+        );
+        if (group) {
+          const nextCollapsed = group.getAttribute('data-collapsed') !== 'true';
+          group.setAttribute('data-collapsed', nextCollapsed ? 'true' : 'false');
+          const pill = group.querySelector<HTMLElement>('.paren-pill');
+          if (pill) {
+            pill.setAttribute('aria-expanded', nextCollapsed ? 'false' : 'true');
+          }
+        }
+      }
+      return;
+    }
 
     const mark = targetEl.closest('mark.term-inline');
     if (mark) {
@@ -766,8 +804,37 @@ export function ViewerTab({
                   {yomikaeGroups.length > 0 && (
                     <span className="chip violet">読替え {yomikaeGroups.length} 件</span>
                   )}
+                  {structureStats && structureStats.maxParenDepth >= 2 && (
+                    <span className="chip">括弧最大 {structureStats.maxParenDepth} 重</span>
+                  )}
+                  {structureStats && structureStats.provisoCount > 0 && (
+                    <span className="chip amber">ただし書 {structureStats.provisoCount} 件</span>
+                  )}
                 </div>
                 <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                  {structureStats &&
+                    (structureStats.parenCount > 0 || structureStats.provisoCount > 0) && (
+                      <button
+                        type="button"
+                        className={`btn ${highlightStructure ? 'active' : ''}`}
+                        aria-pressed={highlightStructure}
+                        onClick={() => setHighlightStructure((prev) => !prev)}
+                      >
+                        <Braces size={14} />
+                        構造ハイライト
+                      </button>
+                    )}
+                  {structureStats && structureStats.collapsibleCount > 0 && (
+                    <button
+                      type="button"
+                      className={`btn ${collapseParens ? 'active' : ''}`}
+                      aria-pressed={collapseParens}
+                      onClick={() => setCollapseParens((prev) => !prev)}
+                    >
+                      <FoldVertical size={14} />
+                      括弧を畳む
+                    </button>
+                  )}
                   {lawDefinedTermMap.size > 0 && (
                     <button
                       type="button"

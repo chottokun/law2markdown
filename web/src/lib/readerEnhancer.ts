@@ -9,7 +9,34 @@ export interface ParsedMarkdownHref {
   anchorId: string | null;
 }
 
-const SKIP_ANNOTATE_TAGS = new Set(['a', 'code', 'pre', 'h1', 'h2', 'h3', 'mark']);
+const SKIP_ANNOTATE_TAGS = new Set(['a', 'code', 'pre', 'h1', 'h2', 'h3', 'button', 'mark']);
+const READER_SANITIZE_ATTRS = [
+  'id',
+  'class',
+  'data-term',
+  'data-def-article',
+  'data-paren-id',
+  'data-paren-toggle',
+  'data-collapsed',
+  'aria-expanded',
+  'aria-label',
+  'title',
+  'tabindex',
+];
+
+export interface StructureEnhanceOptions {
+  highlightParens: boolean;
+  collapseParens: boolean;
+  minCollapseChars?: number;
+  highlightProviso: boolean;
+}
+
+export interface StructureStats {
+  parenCount: number;
+  maxParenDepth: number;
+  collapsibleCount: number;
+  provisoCount: number;
+}
 
 function escapeHtmlAttr(value: string): string {
   return value
@@ -93,6 +120,242 @@ export function parseMarkdownArticleHref(href: string): ParsedMarkdownHref | nul
   }
 
   return { isExternal, dirName, articleNum, anchorId };
+}
+
+function matchBalancedFullWidthParens(text: string): Map<number, number> {
+  const pairs = new Map<number, number>();
+  const stack: number[] = [];
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '（') {
+      stack.push(i);
+    } else if (ch === '）' && stack.length > 0) {
+      const openIdx = stack.pop()!;
+      pairs.set(openIdx, i);
+    }
+  }
+  return pairs;
+}
+
+/**
+ * 条文本文 Markdown の括弧ネスト・折りたたみ対象・ただし書の件数を解析する。
+ * 末尾の参照・定義フッターおよび見出し・階層文脈行は集計対象外とする。
+ */
+export function analyzeLegalStructure(rawContent: string, minCollapseChars = 14): StructureStats {
+  if (!rawContent) {
+    return { parenCount: 0, maxParenDepth: 0, collapsibleCount: 0, provisoCount: 0 };
+  }
+  const withoutFooter = rawContent.split(/\n---\s*\n|\n## /)[0] ?? '';
+  const bodyLines = withoutFooter
+    .split('\n')
+    .map((line) => line.replace(/<[^>]*>/g, '').trim())
+    .filter((line) => line && !line.startsWith('#') && !line.startsWith('**階層文脈**'));
+  const cleanBody = bodyLines.join('\n');
+
+  const pairs = matchBalancedFullWidthParens(cleanBody);
+  const closeIndices = new Set<number>(pairs.values());
+
+  let depth = 0;
+  let maxParenDepth = 0;
+  let collapsibleCount = 0;
+  for (let i = 0; i < cleanBody.length; i++) {
+    const closeIdx = pairs.get(i);
+    if (closeIdx !== undefined) {
+      depth += 1;
+      if (depth > maxParenDepth) {
+        maxParenDepth = depth;
+      }
+      if (depth === 1 && closeIdx - i - 1 >= minCollapseChars) {
+        collapsibleCount += 1;
+      }
+    } else if (closeIndices.has(i) && depth > 0) {
+      depth -= 1;
+    }
+  }
+
+  const provisoMatches = cleanBody.match(/ただし、/g);
+  return {
+    parenCount: pairs.size,
+    maxParenDepth,
+    collapsibleCount,
+    provisoCount: provisoMatches ? provisoMatches.length : 0,
+  };
+}
+
+function enhanceStructureTextToken(
+  token: string,
+  options: StructureEnhanceOptions,
+  nextIdRef: { current: number },
+): string {
+  const minCollapseChars = options.minCollapseChars ?? 14;
+  const hasParen = token.includes('（') && token.includes('）');
+  const hasProviso = options.highlightProviso && token.includes('ただし、');
+  if (!hasParen && !hasProviso) {
+    return token;
+  }
+
+  const pairs = hasParen ? matchBalancedFullWidthParens(token) : new Map<number, number>();
+  const closeIndices = new Set<number>(pairs.values());
+
+  const renderRange = (start: number, end: number, depth: number): string => {
+    let out = '';
+    let i = start;
+    while (i < end) {
+      const closeIdx = pairs.get(i);
+      if (closeIdx !== undefined && closeIdx < end) {
+        const innerLen = closeIdx - i - 1;
+        const innerHtml = renderRange(i + 1, closeIdx, depth + 1);
+        if (
+          depth === 1 &&
+          innerLen >= minCollapseChars &&
+          (options.highlightParens || options.collapseParens)
+        ) {
+          const pid = `pg-${nextIdRef.current++}`;
+          const collapsedAttr = options.collapseParens ? 'true' : 'false';
+          const expandedAttr = options.collapseParens ? 'false' : 'true';
+          out +=
+            `<span class="paren-group paren-d1" data-paren-id="${pid}" data-collapsed="${collapsedAttr}">` +
+            `<button type="button" class="paren-pill" data-paren-toggle="${pid}" aria-expanded="${expandedAttr}" title="クリックで括弧内を展開">（…${innerLen}字）</button>` +
+            `<span class="paren-content">（${innerHtml}<button type="button" class="paren-close-btn" data-paren-toggle="${pid}" aria-label="この括弧を畳む" title="この括弧を畳む">−</button>）</span>` +
+            '</span>';
+        } else if (options.highlightParens) {
+          const depthClass = `paren-d${Math.min(4, depth)}`;
+          out += `<span class="paren-depth ${depthClass}">（${innerHtml}）</span>`;
+        } else {
+          out += `（${innerHtml}）`;
+        }
+        i = closeIdx + 1;
+      } else {
+        out += token[i];
+        i += 1;
+      }
+    }
+    return out;
+  };
+
+  if (!hasProviso) {
+    return renderRange(0, token.length, 1);
+  }
+
+  // Split top-level (depth === 0) proviso clauses starting with `ただし、` through the next `。`.
+  const parts: { start: number; end: number; isProviso: boolean }[] = [];
+  let segStart = 0;
+  let i = 0;
+  let depth = 0;
+  let inProviso = false;
+
+  while (i < token.length) {
+    if (pairs.has(i)) {
+      depth += 1;
+      i += 1;
+      continue;
+    }
+    if (closeIndices.has(i) && depth > 0) {
+      depth -= 1;
+      i += 1;
+      continue;
+    }
+
+    if (depth === 0 && !inProviso && token.startsWith('ただし、', i)) {
+      if (i > segStart) {
+        parts.push({ start: segStart, end: i, isProviso: false });
+      }
+      segStart = i;
+      inProviso = true;
+      i += 'ただし、'.length;
+      continue;
+    }
+
+    if (depth === 0 && inProviso && token[i] === '。') {
+      parts.push({ start: segStart, end: i + 1, isProviso: true });
+      segStart = i + 1;
+      inProviso = false;
+      i += 1;
+      continue;
+    }
+
+    i += 1;
+  }
+
+  if (segStart < token.length) {
+    parts.push({ start: segStart, end: token.length, isProviso: inProviso });
+  }
+
+  return parts
+    .map((part) => {
+      const rendered = renderRange(part.start, part.end, 1);
+      if (part.isProviso) {
+        return `<span class="proviso-clause"><span class="proviso-badge">ただし書</span>${rendered}</span>`;
+      }
+      return rendered;
+    })
+    .join('');
+}
+
+/**
+ * サニタイズ済み条文 HTML の本文部分に、括弧ネスト色分け・折りたたみピル・ただし書ハイライトを付与する。
+ */
+export function enhanceLegalStructureHtml(
+  sanitizedHtml: string,
+  options: StructureEnhanceOptions,
+): string {
+  if (
+    !sanitizedHtml ||
+    (!options.highlightParens && !options.collapseParens && !options.highlightProviso)
+  ) {
+    return sanitizedHtml;
+  }
+
+  let skipDepth = 0;
+  let inFooter = false;
+  let inH2 = false;
+  const nextIdRef = { current: 1 };
+  const chunks: string[] = [];
+  const tokenRe = /(<[^>]+>|[^<]+)/g;
+  let match: RegExpExecArray | null;
+
+  while ((match = tokenRe.exec(sanitizedHtml)) !== null) {
+    const token = match[0];
+    if (token.startsWith('<')) {
+      if (/^<\s*hr\b/i.test(token)) {
+        inFooter = true;
+      }
+      const tagMatch = /^<\s*(\/?)\s*([a-zA-Z0-9]+)/.exec(token);
+      if (tagMatch) {
+        const isClosing = tagMatch[1] === '/';
+        const tagName = tagMatch[2].toLowerCase();
+        const selfClosing = token.endsWith('/>');
+        if (tagName === 'h2' && !selfClosing) {
+          inH2 = !isClosing;
+        }
+        if (SKIP_ANNOTATE_TAGS.has(tagName) && !selfClosing) {
+          if (isClosing) {
+            skipDepth = Math.max(0, skipDepth - 1);
+          } else {
+            skipDepth += 1;
+          }
+        }
+      }
+      chunks.push(token);
+      continue;
+    }
+
+    if (inH2 && (token.includes('参照・関連規定') || token.includes('定義されている用語'))) {
+      inFooter = true;
+    }
+
+    if (inFooter || skipDepth > 0) {
+      chunks.push(token);
+      continue;
+    }
+
+    chunks.push(enhanceStructureTextToken(token, options, nextIdRef));
+  }
+
+  return DOMPurify.sanitize(chunks.join(''), {
+    USE_PROFILES: { html: true },
+    ADD_ATTR: READER_SANITIZE_ATTRS,
+  });
 }
 
 /**
@@ -194,6 +457,6 @@ export function annotateDefinedTermsHtml(
 
   return DOMPurify.sanitize(chunks.join(''), {
     USE_PROFILES: { html: true },
-    ADD_ATTR: ['id', 'class', 'data-term', 'data-def-article', 'tabindex'],
+    ADD_ATTR: READER_SANITIZE_ATTRS,
   });
 }
