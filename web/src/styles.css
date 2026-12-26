@@ -1217,3 +1217,233 @@ textarea {
   color: #fbbf24;
 }
 
+/* Legal Structure Highlighting & Parenthesis Collapse */
+.paren-group[data-collapsed='true'] .paren-content {
+  display: none;
+}
+
+.paren-group[data-collapsed='false'] .paren-pill {
+  display: none;
+}
+
+.paren-pill {
+  display: inline-flex;
+  align-items: center;
+  margin: 0 0.1rem;
+  padding: 0.05rem 0.42rem;
+  border-radius: 999px;
+  border: 1px solid rgba(56, 189, 248, 0.55);
+  background: rgba(56, 189, 248, 0.16);
+  color: #bae6fd;
+  font-size: 0.78em;
+  font-family: var(--font-mono);
+  cursor: pointer;
+  vertical-align: baseline;
+}
+
+.paren-pill:hover {
+  background: rgba(56, 189, 248, 0.28);
+}
+
+.paren-close-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-left: 0.18rem;
+  padding: 0 0.28rem;
+  border-radius: 4px;
+  border: 1px solid rgba(56, 189, 248, 0.4);
+  background: rgba(15, 23, 42, 0.5);
+  color: #7dd3fc;
+  font-size: 0.76em;
+  line-height: 1.25;
+  cursor: pointer;
+}
+
+.paren-close-btn:hover {
+  background: rgba(56, 189, 248, 0.25);
+}
+
+.paren-group.paren-d1 > .paren-content,
+.paren-depth.paren-d1 {
+  background: rgba(56, 189, 248, 0.1);
+  border-bottom: 1.5px solid rgba(56, 189, 248, 0.45);
+  border-radius: 3px;
+  padding: 0.02rem 0.08rem;
+}
+
+.paren-depth.paren-d2 {
+  background: rgba(245, 158, 11, 0.12);
+  border-bottom: 1.5px solid rgba(245, 158, 11, 0.5);
+  border-radius: 3px;
+  padding: 0.02rem 0.06rem;
+}
+
+.paren-depth.paren-d3 {
+  background: rgba(167, 139, 250, 0.14);
+  border-bottom: 1.5px solid rgba(167, 139, 250, 0.55);
+  border-radius: 3px;
+  padding: 0.02rem 0.06rem;
+}
+
+.paren-depth.paren-d4 {
+  background: rgba(244, 63, 94, 0.14);
+  border-bottom: 1.5px solid rgba(244, 63, 94, 0.55);
+  border-radius: 3px;
+  padding: 0.02rem 0.06rem;
+}
+
+.proviso-clause {
+  background: rgba(245, 158, 11, 0.12);
+  border-left: 3px solid rgba(245, 158, 11, 0.78);
+  border-radius: 2px;
+  padding: 0.06rem 0.3rem;
+}
+
+.proviso-badge {
+  display: inline-block;
+  margin-right: 0.3rem;
+  padding: 0.02rem 0.34rem;
+  border-radius: 4px;
+  background: rgba(245, 158, 11, 0.25);
+  color: #fde68a;
+  font-size: 0.72em;
+  font-weight: 700;
+  vertical-align: 0.05em;
+}
+
+.chip.rose {
+  background: rgba(244, 63, 94, 0.16);
+  border-color: rgba(251, 113, 133, 0.45);
+  color: #fda4af;
+}
+
+/* SVG Visualizations (Treemap / Genome / Cascade) */
+.viz-stage {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  background: #0b1120;
+}
+
+.viz-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  padding: 0.55rem 0.85rem;
+  background: rgba(15, 23, 42, 0.9);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.viz-breadcrumb {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.viz-sep {
+  color: #475569;
+  font-size: 0.8rem;
+  margin: 0 0.15rem;
+}
+
+.viz-hint {
+  font-size: 0.74rem;
+  color: #94a3b8;
+}
+
+.viz-svg-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.4rem 0.6rem;
+  overflow: hidden;
+}
+
+.viz-svg {
+  width: 100%;
+  height: 100%;
+  max-height: 100%;
+  display: block;
+}
+
+.viz-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  padding: 0.45rem 0.85rem;
+  background: rgba(15, 23, 42, 0.92);
+  border-top: 1px solid var(--border-subtle);
+  font-size: 0.78rem;
+  color: #cbd5e1;
+}
+
+.viz-legend {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  font-size: 0.74rem;
+  color: #94a3b8;
+}
+
+.viz-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.viz-legend i {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+}
+
+.viz-tooltip {
+  min-height: 1.2em;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+}
+
+/* Law Complexity Bubble Map */
+.bubble-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  margin-bottom: 0.8rem;
+}
+
+.bubble-axis-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+}
+
+.bubble-axis-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+}
+
+.bubble-chart-wrap {
+  height: 360px;
+}
+
+
+
+

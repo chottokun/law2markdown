@@ -362,3 +362,147 @@ inbound_references: []
         assert missing_issue["article_num"] == "12_2"
         assert int_data["top_laws"][0]["law_id"] == "501M60000000001"
         assert int_data["top_laws"][0]["total"] == 2
+
+
+def test_law_complexity_helpers_and_summary_export() -> None:
+    from law2markdown.dataset import (
+        _article_body_char_count,
+        _max_paren_depth,
+        _parse_promulgation_year,
+    )
+
+    # Promulgation year parsing
+    assert _parse_promulgation_year("明治二十九年法律第八十九号") == 1896
+    assert _parse_promulgation_year("大正十一年法律第一号") == 1922
+    assert _parse_promulgation_year("昭和二十二年法律第四十九号") == 1947
+    assert _parse_promulgation_year("平成十七年法律第八十六号") == 2005
+    assert _parse_promulgation_year("令和元年法律第一号") == 2019
+    assert _parse_promulgation_year("令和6年政令第12号") == 2024
+    assert _parse_promulgation_year("不明な法令番号") is None
+
+    # Body char count & parenthesis nesting depth (footer ignored)
+    sample_body = (
+        '<a id="p1"></a>甲（乙（丙（丁）ホ）ヘ）とする。\n'
+        "## 参照・関連規定\n"
+        "（（（（フッター内の深い括弧））））"
+    )
+    assert _max_paren_depth(sample_body) == 3
+    assert _max_paren_depth("括弧のない条文。") == 0
+    assert _max_paren_depth("閉じていない（括弧（ネスト）") == 2
+    assert _article_body_char_count(sample_body) == len("甲（乙（丙（丁）ホ）ヘ）とする。")
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        base = Path(tmpdir)
+        law_a = base / "法A"
+        (law_a / "articles").mkdir(parents=True)
+        (law_a / "yomikae.json").write_text(
+            json.dumps(
+                {
+                    "law_id": "322AC0000000049",
+                    "rules": [
+                        {
+                            "source_article_id": "art_001_第一条",
+                            "source_paragraph": 1,
+                            "target_law_id": "129AC0000000089",
+                            "target_article_num": "1",
+                            "target_paragraph": None,
+                            "before_text": "甲",
+                            "after_text": "乙",
+                            "kind": "inline",
+                        },
+                        {
+                            "source_article_id": "art_001_第一条",
+                            "source_paragraph": 1,
+                            "target_law_id": "129AC0000000089",
+                            "target_article_num": "2",
+                            "target_paragraph": None,
+                            "before_text": "丙",
+                            "after_text": "丁",
+                            "kind": "table",
+                        },
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        (law_a / "articles" / "art_001_第一条.md").write_text(
+            """---
+title: "労働基準法 第一条"
+law_id: "322AC0000000049"
+law_num: "昭和二十二年法律第四十九号"
+article_num: "1"
+hierarchy_path: "労働基準法 > 第一条"
+outbound_references:
+  - "art_001_002_第一条の二"
+inbound_references: []
+external_references:
+  - "129AC0000000089#art_001_第一条"
+defined_terms: ["労働者"]
+---
+<a id="p1"></a>甲（乙（丙）丁）とする。
+## 参照・関連規定
+（（（フッター）））
+""",
+            encoding="utf-8",
+        )
+        (law_a / "articles" / "art_001_002_第一条の二.md").write_text(
+            """---
+title: "労働基準法 第一条の二"
+law_id: "322AC0000000049"
+law_num: "昭和二十二年法律第四十九号"
+article_num: "1_2"
+hierarchy_path: "労働基準法 > 第一条の二"
+outbound_references: []
+inbound_references:
+  - "art_001_第一条"
+---
+本文。
+""",
+            encoding="utf-8",
+        )
+
+        law_b = base / "民法"
+        (law_b / "articles").mkdir(parents=True)
+        (law_b / "articles" / "art_001_第一条.md").write_text(
+            """---
+title: "民法 第一条"
+law_id: "129AC0000000089"
+law_num: "明治二十九年法律第八十九号"
+article_num: "1"
+hierarchy_path: "民法 > 第一条"
+outbound_references: []
+inbound_references: []
+---
+基本原則。
+""",
+            encoding="utf-8",
+        )
+
+        records = collect_article_records(base)
+        summary_path = base / "laws_summary.json"
+        export_summary_json(records, summary_path)
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        complexity = {item["law_id"]: item for item in summary["lawComplexity"]}
+
+        assert set(complexity) == {"322AC0000000049", "129AC0000000089"}
+        c_a = complexity["322AC0000000049"]
+        assert c_a["year"] == 1947
+        assert c_a["law_type"] == "法律"
+        assert c_a["article_count"] == 2
+        assert c_a["branch_count"] == 1
+        assert c_a["branch_rate"] == 50.0
+        assert c_a["max_bracket_depth"] == 2
+        assert c_a["avg_bracket_depth"] == 1.0
+        assert c_a["avg_chars"] == round((len("甲（乙（丙）丁）とする。") + len("本文。")) / 2)
+        assert c_a["in_weight"] == 0
+        assert c_a["out_weight"] == 1
+        assert c_a["internal_edges"] == 1
+        assert c_a["term_count"] == 1
+        assert c_a["yomikae_count"] == 2
+
+        c_b = complexity["129AC0000000089"]
+        assert c_b["year"] == 1896
+        assert c_b["in_weight"] == 1
+        assert c_b["out_weight"] == 0
+        assert c_b["yomikae_count"] == 0

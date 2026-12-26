@@ -21,12 +21,14 @@ vi.mock('./duckdb', () => ({
 }));
 
 import {
+  enrichComplexityMetricsWithDuckDb,
   fetchAnalyticsSummary,
   fetchArticleDetail,
   fetchExternalInboundReferences,
   fetchIntegritySummary,
   fetchLawArticles,
   fetchLawCatalog,
+  fetchLawComplexityMetrics,
   fetchMacroGraph,
   parseIntegrityJsonPayload,
   resetQueryCaches,
@@ -380,5 +382,123 @@ describe('queries remote summary fast-path and DuckDB fallback', () => {
 
     fetchMock.mockResolvedValueOnce({ ok: false });
     expect(await fetchIntegritySummary()).toBeNull();
+  });
+
+  it('loads lawComplexity from summary JSON and enriches fallback metrics via DuckDB without JSON functions', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: true,
+        json: async () => ({
+          catalog: [
+            {
+              law_id: 'L1',
+              law_num: '昭和二十二年法律第四十九号',
+              law_title: '労働基準法',
+              article_count: 100,
+            },
+          ],
+          analytics: {
+            totalArticles: 100,
+            totalLaws: 1,
+            totalLawVersions: 1,
+            totalOutboundEdges: 10,
+            totalDefinedTerms: 5,
+            eraDistribution: [],
+            topLawsByArticles: [],
+            topLawsByTerms: [],
+          },
+          lawComplexity: [
+            {
+              law_id: 'L1',
+              law_title: '労働基準法',
+              law_num: '昭和二十二年法律第四十九号',
+              law_type: '法律',
+              year: 1947,
+              article_count: 100,
+              branch_count: 12,
+              branch_rate: 12.0,
+              avg_chars: 250,
+              max_bracket_depth: 3,
+              avg_bracket_depth: 1.2,
+              in_weight: 50,
+              out_weight: 10,
+              internal_edges: 20,
+              term_count: 5,
+              yomikae_count: 2,
+            },
+          ],
+        }),
+      })),
+    );
+
+    const loaded = await fetchLawComplexityMetrics();
+    expect(loaded).toHaveLength(1);
+    expect(loaded[0].branch_rate).toBe(12.0);
+    expect(getDuckDbMock).not.toHaveBeenCalled();
+
+    // Test fallback + DuckDB enrichment when lawComplexity is absent
+    resetQueryCaches();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: true,
+        json: async () => ({
+          catalog: [
+            {
+              law_id: 'L1',
+              law_num: '昭和二十二年法律第四十九号',
+              law_title: '労働基準法',
+              article_count: 20,
+            },
+          ],
+          analytics: {
+            totalArticles: 20,
+            totalLaws: 1,
+            totalLawVersions: 1,
+            totalOutboundEdges: 4,
+            totalDefinedTerms: 2,
+            eraDistribution: [],
+            topLawsByArticles: [],
+            topLawsByTerms: [],
+          },
+        }),
+      })),
+    );
+
+    queryMock
+      .mockResolvedValueOnce({
+        toArray: () => [
+          { column_name: 'law_id' },
+          { column_name: 'yomikae_rules_json' },
+        ],
+      })
+      .mockResolvedValueOnce({
+        toArray: () => [
+          {
+            law_id: 'L1',
+            art_cnt: 20n,
+            branch_cnt: 5n,
+            avg_chars: 321,
+            internal_edges: 8n,
+            term_cnt: 3n,
+            yomikae_cnt: 2n,
+          },
+        ],
+      });
+
+    const fallback = await fetchLawComplexityMetrics();
+    expect(fallback[0].branch_rate).toBeNull();
+    expect(fallback[0].year).toBe(1947);
+
+    const enriched = await enrichComplexityMetricsWithDuckDb(fallback);
+    const sqlUsed = String(queryMock.mock.calls[1][0]);
+    expect(sqlUsed).not.toMatch(/json_extract|from_json/i);
+    expect(enriched[0].branch_count).toBe(5);
+    expect(enriched[0].branch_rate).toBe(25);
+    expect(enriched[0].avg_chars).toBe(321);
+    expect(enriched[0].internal_edges).toBe(8);
+    expect(enriched[0].term_count).toBe(3);
+    expect(enriched[0].yomikae_count).toBe(2);
   });
 });

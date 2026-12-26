@@ -275,5 +275,69 @@ describe('GraphTab', () => {
       expect(screen.getByRole('button', { name: '日本国憲法 (5件)' })).toBeInTheDocument();
     });
   });
+
+  it('switches cleanly between Treemap, Article Genome, and Law Cascade SVG modes', async () => {
+    fetchLawArticlesMock.mockResolvedValue(sampleArticles);
+    fetchMacroGraphMock.mockResolvedValue({
+      nodes: [
+        {
+          law_id: '321CONSTITUTION',
+          law_title: '日本国憲法',
+          law_num: '昭和二十一年憲法',
+          law_type: '憲法',
+          article_count: 2,
+          in_weight: 5,
+          out_weight: 1,
+        },
+        {
+          law_id: '329AC0000000089',
+          law_title: '民法',
+          law_num: '明治二十九年法律第八十九号',
+          law_type: '法律',
+          article_count: 1050,
+          in_weight: 2,
+          out_weight: 3,
+        },
+      ],
+      edges: [{ source: '329AC0000000089', target: '321CONSTITUTION', weight: 5 }],
+    });
+
+    const onOpenInViewer = vi.fn();
+    render(
+      <GraphTab
+        catalog={catalog}
+        selectedLawId="321CONSTITUTION"
+        selectedArticleNum={null}
+        onSelectLaw={vi.fn()}
+        onOpenInViewer={onOpenInViewer}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('条文ノード: 2')).toBeInTheDocument();
+    });
+
+    // Treemap mode
+    fireEvent.click(screen.getByRole('button', { name: '階層マップ' }));
+    expect(screen.getByRole('img', { name: '法令階層 Treemap ヒートマップ' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '日本国憲法 第一条 を選択' }));
+    expect(screen.getByRole('button', { name: 'ビューワーで条文を読む' })).toBeInTheDocument();
+
+    // Article Genome mode
+    fireEvent.click(screen.getByRole('button', { name: '条文ゲノム' }));
+    expect(screen.getByRole('img', { name: '条文ゲノム Arc Diagram' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '日本国憲法 第二条 をフォーカス' }));
+    fireEvent.click(screen.getByRole('button', { name: 'ビューワーで条文を読む' }));
+    expect(onOpenInViewer).toHaveBeenCalledWith('321CONSTITUTION', '2');
+
+    // Law Cascade mode
+    fireEvent.click(screen.getByRole('button', { name: '法体系フロー' }));
+    await waitFor(() => {
+      expect(screen.getByRole('img', { name: '法体系カスケードフロー図' })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: '民法 を選択' }));
+    fireEvent.click(screen.getByRole('button', { name: 'ビューワーで開く' }));
+    expect(onOpenInViewer).toHaveBeenCalledWith('329AC0000000089');
+  });
 });
 

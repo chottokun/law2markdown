@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from law2markdown.analyzer.reference import normalize_num_parts
+from law2markdown.analyzer.reference import kanji_to_int, normalize_num_parts
 
 try:
     import yaml
@@ -31,6 +31,16 @@ _LAW_TYPE_ORDER = ("憲法", "法律", "政令", "勅令", "府省令", "規則"
 _LOC_ARTICLE_RE = re.compile(
     r"第([〇零一二三四五六七八九十百千万\d]+)条((?:の[〇零一二三四五六七八九十百千万\d]+)*)"
 )
+_ANCHOR_TAG_RE = re.compile(r'<a\s+id="[^"]*"></a>')
+_PAREN_RE = re.compile(r"[（）]")
+_ERA_YEAR_RE = re.compile(r"^(明治|大正|昭和|平成|令和)(元|[〇零一二三四五六七八九十百\d]+)年")
+_ERA_OFFSETS: dict[str, int] = {
+    "明治": 1867,
+    "大正": 1911,
+    "昭和": 1925,
+    "平成": 1988,
+    "令和": 2018,
+}
 
 logger = logging.getLogger(__name__)
 
@@ -406,6 +416,60 @@ def _classify_law_type(law_num: str) -> str:
     return "その他"
 
 
+def _parse_promulgation_year(law_num: str) -> int | None:
+    """法令番号から公布年（西暦）を抽出する."""
+    match = _ERA_YEAR_RE.match(law_num.strip())
+    if not match:
+        return None
+    offset = _ERA_OFFSETS.get(match.group(1))
+    if offset is None:
+        return None
+    raw_year = match.group(2)
+    era_year = 1 if raw_year == "元" else kanji_to_int(raw_year)
+    if era_year <= 0:
+        return None
+    year = offset + era_year
+    return year if 1868 <= year <= 2100 else None
+
+
+def _strip_article_footer(content: str) -> str:
+    """本文末尾に付与された参照・定義フッターを除外する."""
+    return content.split("\n## ", 1)[0]
+
+
+def _article_body_char_count(content: str) -> int:
+    """HTML アンカーと参照フッターを除いた条文本文の文字数を返す."""
+    return len(_ANCHOR_TAG_RE.sub("", _strip_article_footer(content)).strip())
+
+
+def _max_paren_depth(content: str) -> int:
+    """条文本文内の全角括弧（…）の最大ネスト深さを返す."""
+    body = _strip_article_footer(content)
+    if "（" not in body:
+        return 0
+    depth = 0
+    max_depth = 0
+    for ch in _PAREN_RE.findall(body):
+        if ch == "（":
+            depth += 1
+            if depth > max_depth:
+                max_depth = depth
+        elif depth > 0:
+            depth -= 1
+    return max_depth
+
+
+def _count_yomikae_rules(yomikae_rules_json: str) -> int:
+    """yomikae_rules_json 文字列に含まれるルール件数を安全に返す."""
+    if not yomikae_rules_json or yomikae_rules_json == "[]":
+        return 0
+    try:
+        parsed = json.loads(yomikae_rules_json)
+        return len(parsed) if isinstance(parsed, list) else 0
+    except Exception:
+        return 0
+
+
 def export_summary_json(records: list[LawArticleRecord], output_json_path: Path) -> Path:
     """Web ビューワーおよびアナリティクス初期表示用の軽量事前集計 JSON を出力する."""
     by_law_id: dict[str, dict[str, Any]] = {}
@@ -414,9 +478,16 @@ def export_summary_json(records: list[LawArticleRecord], output_json_path: Path)
     total_defined_terms = 0
 
     for rec in records:
-        total_outbound_edges += len(rec.outbound_references)
+        out_len = len(rec.outbound_references)
+        term_len = len(rec.defined_terms)
+        total_outbound_edges += out_len
         total_external_edges += len(rec.external_references)
-        total_defined_terms += len(rec.defined_terms)
+        total_defined_terms += term_len
+        is_branch = 1 if "_" in rec.article_num else 0
+        char_count = _article_body_char_count(rec.content)
+        paren_depth = _max_paren_depth(rec.content)
+        yomikae_len = _count_yomikae_rules(rec.yomikae_rules_json)
+
         entry = by_law_id.get(rec.law_id)
         if entry is None:
             by_law_id[rec.law_id] = {
@@ -424,11 +495,24 @@ def export_summary_json(records: list[LawArticleRecord], output_json_path: Path)
                 "law_num": rec.law_num,
                 "law_title": rec.law_title,
                 "article_count": 1,
-                "term_count": len(rec.defined_terms),
+                "term_count": term_len,
+                "branch_count": is_branch,
+                "total_chars": char_count,
+                "max_bracket_depth": paren_depth,
+                "bracket_depth_sum": paren_depth,
+                "internal_edges": out_len,
+                "yomikae_count": yomikae_len,
             }
         else:
             entry["article_count"] += 1
-            entry["term_count"] += len(rec.defined_terms)
+            entry["term_count"] += term_len
+            entry["branch_count"] += is_branch
+            entry["total_chars"] += char_count
+            if paren_depth > entry["max_bracket_depth"]:
+                entry["max_bracket_depth"] = paren_depth
+            entry["bracket_depth_sum"] += paren_depth
+            entry["internal_edges"] += out_len
+            entry["yomikae_count"] += yomikae_len
 
     catalog = sorted(
         (
@@ -594,6 +678,63 @@ def export_summary_json(records: list[LawArticleRecord], output_json_path: Path)
         if src in selected_set and tgt in selected_set
     ][:1500]
 
+    complexity_ids: list[str] = []
+    complexity_set: set[str] = set()
+    max_complexity_laws = 300
+
+    def _add_complexity_id(pid: str | None) -> None:
+        if pid and pid in primary_by_id and pid not in complexity_set:
+            if len(complexity_ids) < max_complexity_laws:
+                complexity_set.add(pid)
+                complexity_ids.append(pid)
+
+    for core_base in CORE_LAWS:
+        _add_complexity_id(base_key_to_primary.get(core_base))
+    for item in unique_laws[:150]:
+        _add_complexity_id(item["law_id"])
+    for pid in ranked_by_deg:
+        if len(complexity_ids) >= max_complexity_laws:
+            break
+        _add_complexity_id(pid)
+    for item in sorted(
+        unique_laws,
+        key=lambda x: (-x["article_count"], x["law_id"]),
+    ):
+        if len(complexity_ids) >= max_complexity_laws:
+            break
+        _add_complexity_id(item["law_id"])
+
+    law_complexity: list[dict[str, Any]] = []
+    for pid in sorted(
+        complexity_ids,
+        key=lambda p: (-primary_by_id[p]["article_count"], p),
+    ):
+        item = primary_by_id[pid]
+        art_cnt = item["article_count"]
+        branch_cnt = item["branch_count"]
+        law_complexity.append(
+            {
+                "law_id": pid,
+                "law_title": item["law_title"],
+                "law_num": item["law_num"],
+                "law_type": _classify_law_type(item["law_num"]),
+                "year": _parse_promulgation_year(item["law_num"]),
+                "article_count": art_cnt,
+                "branch_count": branch_cnt,
+                "branch_rate": round((branch_cnt / art_cnt) * 100, 1) if art_cnt > 0 else 0.0,
+                "avg_chars": round(item["total_chars"] / art_cnt) if art_cnt > 0 else 0,
+                "max_bracket_depth": item["max_bracket_depth"],
+                "avg_bracket_depth": (
+                    round(item["bracket_depth_sum"] / art_cnt, 2) if art_cnt > 0 else 0.0
+                ),
+                "in_weight": in_weights.get(pid, 0),
+                "out_weight": out_weights.get(pid, 0),
+                "internal_edges": item["internal_edges"],
+                "term_count": item["term_count"],
+                "yomikae_count": item["yomikae_count"],
+            }
+        )
+
     payload = {
         "catalog": catalog,
         "analytics": {
@@ -616,6 +757,7 @@ def export_summary_json(records: list[LawArticleRecord], output_json_path: Path)
             "nodes": macro_nodes,
             "edges": macro_edges,
         },
+        "lawComplexity": law_complexity,
     }
 
     output_json_path.parent.mkdir(parents=True, exist_ok=True)

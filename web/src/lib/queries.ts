@@ -1,4 +1,5 @@
 import {
+  buildFallbackComplexityMetrics,
   classifyLawTypeFromLawNum,
   deduplicateLawCatalog,
   deduplicateLawRanking,
@@ -19,6 +20,7 @@ import type {
   IntegrityLawStat,
   IntegritySummary,
   LawCatalogEntry,
+  LawComplexityMetric,
   MacroGraphData,
   MacroGraphEdge,
   MacroGraphNode,
@@ -39,6 +41,7 @@ let topTermsCache: PopularTermEntry[] | null = null;
 let summaryFetchPromise: Promise<boolean> | null = null;
 let tableCapabilities: TableCapabilities | null = null;
 let macroGraphCache: MacroGraphData | null = null;
+let lawComplexityCache: LawComplexityMetric[] | null = null;
 let integritySummaryCache: IntegritySummary | null | undefined = undefined;
 
 export function resetQueryCaches(): void {
@@ -48,6 +51,7 @@ export function resetQueryCaches(): void {
   summaryFetchPromise = null;
   tableCapabilities = null;
   macroGraphCache = null;
+  lawComplexityCache = null;
   integritySummaryCache = undefined;
 }
 
@@ -89,6 +93,7 @@ async function tryLoadRemoteSummary(): Promise<boolean> {
         catalog?: LawCatalogEntry[];
         analytics?: AnalyticsSummary;
         macroGraph?: MacroGraphData;
+        lawComplexity?: LawComplexityMetric[];
       };
       if (
         !Array.isArray(payload?.catalog) ||
@@ -105,6 +110,9 @@ async function tryLoadRemoteSummary(): Promise<boolean> {
         Array.isArray(payload.macroGraph.edges)
       ) {
         macroGraphCache = payload.macroGraph;
+      }
+      if (Array.isArray(payload.lawComplexity)) {
+        lawComplexityCache = payload.lawComplexity;
       }
       return true;
     } catch {
@@ -975,4 +983,81 @@ export async function fetchIntegritySummary(): Promise<IntegritySummary | null> 
   } finally {
     clearTimeout(timer);
   }
+}
+
+/**
+ * 法令複雑度バブルマップ用の指標リストを取得する。
+ * `laws_summary.json` に `lawComplexity` が含まれる場合はそれを優先し、
+ * 未収録の旧スキーマではカタログ＋`macroGraph` からフォールバック生成する。
+ */
+export async function fetchLawComplexityMetrics(): Promise<LawComplexityMetric[]> {
+  await tryLoadRemoteSummary();
+  if (lawComplexityCache && lawComplexityCache.length > 0) {
+    return lawComplexityCache;
+  }
+
+  const catalog = await fetchLawCatalog();
+  let macro: MacroGraphData | null = null;
+  try {
+    macro = await fetchMacroGraph();
+  } catch {
+    macro = null;
+  }
+  lawComplexityCache = buildFallbackComplexityMetrics(catalog, macro, 300);
+  return lawComplexityCache;
+}
+
+/**
+ * 旧形式データセット向けに DuckDB-Wasm の標準集計関数のみで枝番率・平均文字数・
+ * 自法令参照数・定義用語数・読替え有無を補完する（JSON 拡張関数は使用しない）。
+ */
+export async function enrichComplexityMetricsWithDuckDb(
+  baseMetrics: LawComplexityMetric[],
+): Promise<LawComplexityMetric[]> {
+  if (baseMetrics.length === 0) return baseMetrics;
+  const caps = await getTableCapabilities();
+  const yomikaeSelect = caps.hasYomikaeRules
+    ? ",\n        SUM(CASE WHEN yomikae_rules_json IS NOT NULL AND yomikae_rules_json <> '[]' THEN 1 ELSE 0 END) AS yomikae_cnt"
+    : '';
+
+  const { conn } = await getDuckDb();
+  const table = await conn.query(`
+    SELECT
+      law_id,
+      COUNT(*) AS art_cnt,
+      SUM(CASE WHEN strpos(article_num, '_') > 0 THEN 1 ELSE 0 END) AS branch_cnt,
+      ROUND(AVG(LENGTH(split_part(content, chr(10) || '## ', 1)))) AS avg_chars,
+      SUM(LEN(outbound_references)) AS internal_edges,
+      SUM(LEN(defined_terms)) AS term_cnt${yomikaeSelect}
+    FROM laws_articles
+    WHERE article_num IS NOT NULL
+      AND TRIM(article_num) <> ''
+    GROUP BY law_id
+  `);
+
+  const byLawId = new Map<string, Record<string, unknown>>();
+  for (const row of table.toArray() as Record<string, unknown>[]) {
+    const lid = String(row.law_id ?? '');
+    if (lid) byLawId.set(lid, row);
+  }
+
+  const enriched = baseMetrics.map((item) => {
+    const row = byLawId.get(item.law_id);
+    if (!row) return item;
+    const artCnt = toNumber(row.art_cnt);
+    const branchCnt = toNumber(row.branch_cnt);
+    return {
+      ...item,
+      article_count: artCnt > 0 ? artCnt : item.article_count,
+      branch_count: branchCnt,
+      branch_rate: artCnt > 0 ? Math.round((branchCnt / artCnt) * 1000) / 10 : 0,
+      avg_chars: toNumber(row.avg_chars),
+      internal_edges: toNumber(row.internal_edges),
+      term_count: toNumber(row.term_cnt),
+      yomikae_count: caps.hasYomikaeRules ? toNumber(row.yomikae_cnt) : item.yomikae_count,
+    };
+  });
+
+  lawComplexityCache = enriched;
+  return enriched;
 }

@@ -165,3 +165,22 @@ export interface IntegritySummary {
   top_laws: IntegrityLawStat[];
   issues: IntegrityIssueItem[];
 }
+
+export interface LawComplexityMetric {
+  law_id: string;
+  law_title: string;
+  law_num: string;
+  law_type: string;
+  year: number | null;
+  article_count: number;
+  branch_count: number | null;
+  branch_rate: number | null;
+  avg_chars: number | null;
+  max_bracket_depth: number | null;
+  avg_bracket_depth: number | null;
+  in_weight: number;
+  out_weight: number;
+  internal_edges: number | null;
+  term_count: number | null;
+  yomikae_count: number | null;
+}
