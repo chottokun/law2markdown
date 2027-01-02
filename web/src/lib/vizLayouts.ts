@@ -1,6 +1,7 @@
 import { getBaseLawKey } from './analyticsHelpers';
 import { parseRefArticleKey } from './graphBuilder';
 import type { ArticleSummary, MacroGraphData, MacroGraphNode } from './types';
+import { CASCADE_TIER_DEFINITIONS, formatShortArticleLabel } from './vizTheme';
 
 export type TreemapMetric = 'inbound' | 'outbound' | 'external' | 'terms' | 'branch';
 export type GenomeDirectionFilter = 'both' | 'forward' | 'backward';
@@ -16,6 +17,7 @@ export interface TreemapChapterFrame extends LayoutRect {
   label: string;
   articleCount: number;
   metricSum: number;
+  headerHeight: number;
 }
 
 export interface TreemapTile extends LayoutRect {
@@ -71,10 +73,34 @@ export interface GenomeArc {
   spanRatio: number;
 }
 
+export interface GenomeCandidateArc {
+  id: string;
+  sourceNum: string;
+  targetNum: string;
+  direction: 'forward' | 'backward';
+  path: string;
+  spanRatio: number;
+}
+
 export interface GenomeChapterSpan {
   label: string;
   startX: number;
   endX: number;
+}
+
+export interface ArticleGenomeBase {
+  axisY: number;
+  bars: GenomeBar[];
+  candidateArcs: GenomeCandidateArc[];
+  chapterSpans: GenomeChapterSpan[];
+  chapterNames: string[];
+  stats: {
+    totalArticles: number;
+    branchCount: number;
+    branchRate: number;
+    forwardArcCount: number;
+    backwardArcCount: number;
+  };
 }
 
 export interface ArticleGenomeResult {
@@ -137,6 +163,7 @@ export interface LawCascadeResult {
   links: CascadeLink[];
   focusedLawId: string | null;
   fallbackToGlobal: boolean;
+  hiddenSameTierCount: number;
   stats: {
     nodeCount: number;
     linkCount: number;
@@ -163,6 +190,18 @@ export function extractChapterLabel(hierarchyPath: string): string {
   return parts.length > 2 ? parts[1] : '本則';
 }
 
+function deduplicateArticles(articles: ArticleSummary[]): ArticleSummary[] {
+  const seen = new Set<string>();
+  const unique: ArticleSummary[] = [];
+  for (const art of articles) {
+    const id = art.article_num.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    unique.push(id === art.article_num ? art : { ...art, article_num: id });
+  }
+  return unique;
+}
+
 function getArticleMetricValue(art: ArticleSummary, metric: TreemapMetric): number {
   switch (metric) {
     case 'inbound':
@@ -183,36 +222,54 @@ interface WeightedItem {
   value: number;
 }
 
-function worstAspectRatio(row: number[], sideLength: number): number {
-  if (row.length === 0 || sideLength <= 0) return Number.POSITIVE_INFINITY;
-  let sum = 0;
-  let rmax = 0;
-  let rmin = Number.POSITIVE_INFINITY;
-  for (const r of row) {
-    if (r <= 0) continue;
-    sum += r;
-    if (r > rmax) rmax = r;
-    if (r < rmin) rmin = r;
+function worstAspectRatioFromStats(
+  sum: number,
+  max: number,
+  min: number,
+  sideLength: number,
+): number {
+  if (sum <= 0 || min <= 0 || max <= 0 || sideLength <= 0 || !Number.isFinite(min)) {
+    return Number.POSITIVE_INFINITY;
   }
-  if (sum <= 0 || rmin === Number.POSITIVE_INFINITY) return Number.POSITIVE_INFINITY;
   const s2 = sum * sum;
   const w2 = sideLength * sideLength;
-  return Math.max((w2 * rmax) / s2, s2 / (w2 * rmin));
+  return Math.max((w2 * max) / s2, s2 / (w2 * min));
 }
 
 /**
  * Bruls–Huizing–van Wijk の Squarified Treemap アルゴリズムで矩形を割り当てる。
  */
-export function layoutSquarified(items: WeightedItem[], bounds: LayoutRect): Map<string, LayoutRect> {
+export function layoutSquarified(
+  items: WeightedItem[],
+  bounds: LayoutRect,
+): Map<string, LayoutRect> {
   const out = new Map<string, LayoutRect>();
-  const valid = items
-    .filter((i) => i.value > 0)
-    .sort((a, b) => b.value - a.value || a.id.localeCompare(b.id));
-  if (valid.length === 0 || bounds.width <= 0 || bounds.height <= 0) {
+  if (
+    !Number.isFinite(bounds.x) ||
+    !Number.isFinite(bounds.y) ||
+    !Number.isFinite(bounds.width) ||
+    !Number.isFinite(bounds.height) ||
+    bounds.width <= 0 ||
+    bounds.height <= 0
+  ) {
     return out;
   }
 
-  const totalValue = valid.reduce((acc, item) => acc + item.value, 0);
+  const valid = items
+    .filter((i) => Number.isFinite(i.value) && i.value > 0)
+    .sort((a, b) => b.value - a.value || a.id.localeCompare(b.id));
+  if (valid.length === 0) {
+    return out;
+  }
+
+  let totalValue = 0;
+  for (const item of valid) {
+    totalValue += item.value;
+  }
+  if (totalValue <= 0) {
+    return out;
+  }
+
   const totalArea = bounds.width * bounds.height;
   const scale = totalArea / totalValue;
   const scaled = valid.map((item) => ({ id: item.id, area: item.value * scale }));
@@ -223,30 +280,44 @@ export function layoutSquarified(items: WeightedItem[], bounds: LayoutRect): Map
   let currH = bounds.height;
 
   let row: { id: string; area: number }[] = [];
+  let rowSum = 0;
+  let rowMax = 0;
+  let rowMin = Number.POSITIVE_INFINITY;
 
-  const commitRow = (entries: { id: string; area: number }[]) => {
+  const commitRow = (entries: { id: string; area: number }[], areaSum: number, isLastRow: boolean) => {
     if (entries.length === 0) return;
-    const rowArea = entries.reduce((acc, e) => acc + e.area, 0);
     if (currW >= currH) {
-      const stripW = currH > 0 ? rowArea / currH : 0;
+      const stripW = isLastRow ? currW : currH > 0 ? Math.min(currW, areaSum / currH) : 0;
       let y = currY;
-      for (const e of entries) {
-        const h = stripW > 0 ? e.area / stripW : 0;
-        out.set(e.id, { x: currX, y, width: stripW, height: h });
+      const limitY = currY + currH;
+      for (let i = 0; i < entries.length; i++) {
+        const isLastEntry = i === entries.length - 1;
+        const h = isLastEntry
+          ? Math.max(0, limitY - y)
+          : stripW > 0
+            ? Math.max(0, Math.min(limitY - y, entries[i].area / stripW))
+            : 0;
+        out.set(entries[i].id, { x: currX, y, width: stripW, height: h });
         y += h;
       }
       currX += stripW;
-      currW = Math.max(0, currW - stripW);
+      currW = Math.max(0, bounds.x + bounds.width - currX);
     } else {
-      const stripH = currW > 0 ? rowArea / currW : 0;
+      const stripH = isLastRow ? currH : currW > 0 ? Math.min(currH, areaSum / currW) : 0;
       let x = currX;
-      for (const e of entries) {
-        const w = stripH > 0 ? e.area / stripH : 0;
-        out.set(e.id, { x, y: currY, width: w, height: stripH });
+      const limitX = currX + currW;
+      for (let i = 0; i < entries.length; i++) {
+        const isLastEntry = i === entries.length - 1;
+        const w = isLastEntry
+          ? Math.max(0, limitX - x)
+          : stripH > 0
+            ? Math.max(0, Math.min(limitX - x, entries[i].area / stripH))
+            : 0;
+        out.set(entries[i].id, { x, y: currY, width: w, height: stripH });
         x += w;
       }
       currY += stripH;
-      currH = Math.max(0, currH - stripH);
+      currH = Math.max(0, bounds.y + bounds.height - currY);
     }
   };
 
@@ -254,18 +325,32 @@ export function layoutSquarified(items: WeightedItem[], bounds: LayoutRect): Map
     const shortSide = Math.min(currW, currH);
     if (row.length === 0) {
       row.push(item);
+      rowSum = item.area;
+      rowMax = item.area;
+      rowMin = item.area;
       continue;
     }
-    const currAreas = row.map((r) => r.area);
-    const nextAreas = [...currAreas, item.area];
-    if (worstAspectRatio(nextAreas, shortSide) <= worstAspectRatio(currAreas, shortSide)) {
+
+    const currWorst = worstAspectRatioFromStats(rowSum, rowMax, rowMin, shortSide);
+    const nextSum = rowSum + item.area;
+    const nextMax = item.area > rowMax ? item.area : rowMax;
+    const nextMin = item.area < rowMin ? item.area : rowMin;
+    const nextWorst = worstAspectRatioFromStats(nextSum, nextMax, nextMin, shortSide);
+
+    if (nextWorst <= currWorst) {
       row.push(item);
+      rowSum = nextSum;
+      rowMax = nextMax;
+      rowMin = nextMin;
     } else {
-      commitRow(row);
+      commitRow(row, rowSum, false);
       row = [item];
+      rowSum = item.area;
+      rowMax = item.area;
+      rowMin = item.area;
     }
   }
-  commitRow(row);
+  commitRow(row, rowSum, true);
   return out;
 }
 
@@ -280,9 +365,25 @@ export function buildLawTreemap(
   height: number,
   chapterFilter: string | null = null,
 ): LawTreemapResult {
+  const uniqueArticles = deduplicateArticles(articles);
+  if (width <= 0 || height <= 0 || uniqueArticles.length === 0) {
+    return {
+      chapters: [],
+      tiles: [],
+      maxMetric: 0,
+      chapterNames: [],
+      isChapterAggregated: false,
+      stats: {
+        articleCount: 0,
+        chapterCount: 0,
+        metricTotal: 0,
+      },
+    };
+  }
+
   const byChapter = new Map<string, ArticleSummary[]>();
   const chapterNames: string[] = [];
-  for (const art of articles) {
+  for (const art of uniqueArticles) {
     const ch = extractChapterLabel(art.hierarchy_path);
     let list = byChapter.get(ch);
     if (!list) {
@@ -293,7 +394,12 @@ export function buildLawTreemap(
     list.push(art);
   }
 
-  const rootRect: LayoutRect = { x: 4, y: 4, width: Math.max(0, width - 8), height: Math.max(0, height - 8) };
+  const rootRect: LayoutRect = {
+    x: 4,
+    y: 4,
+    width: Math.max(0, width - 8),
+    height: Math.max(0, height - 8),
+  };
 
   if (chapterFilter && byChapter.has(chapterFilter)) {
     const targetArticles = byChapter.get(chapterFilter)!;
@@ -301,7 +407,7 @@ export function buildLawTreemap(
       targetArticles.map((a) => ({ id: a.article_num, value: 1 })),
       rootRect,
     );
-    let maxMetric = 1;
+    let maxMetric = 0;
     let metricTotal = 0;
     const tiles: TreemapTile[] = targetArticles.map((art) => {
       const r = rects.get(art.article_num) ?? { x: 0, y: 0, width: 0, height: 0 };
@@ -311,7 +417,7 @@ export function buildLawTreemap(
       return {
         id: art.article_num,
         kind: 'article',
-        label: `第${art.article_num.replace(/_/g, 'の')}条`,
+        label: formatShortArticleLabel(art.article_num),
         title: art.title,
         chapter: chapterFilter,
         articleNum: art.article_num,
@@ -330,6 +436,7 @@ export function buildLawTreemap(
           label: chapterFilter,
           articleCount: targetArticles.length,
           metricSum: metricTotal,
+          headerHeight: 0,
         },
       ],
       tiles,
@@ -349,10 +456,10 @@ export function buildLawTreemap(
     rootRect,
   );
 
-  const isChapterAggregated = articles.length > 350;
+  const isChapterAggregated = uniqueArticles.length > 350;
   const chapters: TreemapChapterFrame[] = [];
   const tiles: TreemapTile[] = [];
-  let maxMetric = 1;
+  let maxMetric = 0;
   let metricTotal = 0;
 
   for (const ch of chapterNames) {
@@ -362,15 +469,21 @@ export function buildLawTreemap(
     const chBranchCount = list.filter((a) => isBranchArticle(a.article_num)).length;
     metricTotal += chMetricSum;
 
+    const headerHeight = !isChapterAggregated && cr.height >= 42 && cr.width >= 68 ? 16 : 0;
+
     chapters.push({
       ...cr,
       label: ch,
       articleCount: list.length,
       metricSum: chMetricSum,
+      headerHeight,
     });
 
     if (isChapterAggregated) {
-      const displayValue = metric === 'branch' ? Math.round((chBranchCount / Math.max(1, list.length)) * 1000) / 10 : chMetricSum;
+      const displayValue =
+        metric === 'branch'
+          ? Math.round((chBranchCount / Math.max(1, list.length)) * 1000) / 10
+          : chMetricSum;
       const density = chMetricSum / Math.max(1, list.length);
       if (displayValue > maxMetric) maxMetric = displayValue;
       tiles.push({
@@ -392,12 +505,11 @@ export function buildLawTreemap(
       });
     } else {
       const pad = 2;
-      const headerH = cr.height >= 42 && cr.width >= 68 ? 16 : 0;
       const innerRect: LayoutRect = {
         x: cr.x + pad,
-        y: cr.y + headerH + pad,
+        y: cr.y + headerHeight + pad,
         width: Math.max(0, cr.width - pad * 2),
-        height: Math.max(0, cr.height - headerH - pad * 2),
+        height: Math.max(0, cr.height - headerHeight - pad * 2),
       };
       const artRects = layoutSquarified(
         list.map((a) => ({ id: a.article_num, value: 1 })),
@@ -410,7 +522,7 @@ export function buildLawTreemap(
         tiles.push({
           id: art.article_num,
           kind: 'article',
-          label: `第${art.article_num.replace(/_/g, 'の')}条`,
+          label: formatShortArticleLabel(art.article_num),
           title: art.title,
           chapter: ch,
           articleNum: art.article_num,
@@ -432,7 +544,7 @@ export function buildLawTreemap(
     chapterNames,
     isChapterAggregated,
     stats: {
-      articleCount: articles.length,
+      articleCount: uniqueArticles.length,
       chapterCount: chapterNames.length,
       metricTotal,
     },
@@ -440,22 +552,22 @@ export function buildLawTreemap(
 }
 
 /**
- * 条文の法定順序を保持したまま、前方・後方参照アーチと枝番条文の分布（条文ゲノム / Arc Diagram）を構築する。
+ * 条文ゲノムの静的ベース（バー・章スパン・候補アーチの SVG パス）を構築する。
+ * ホバー／フォーカス時に再計算不要にするため `projectGenomeArcs` と 2 段階に分離している。
  */
-export function buildArticleGenome(
+export function buildArticleGenomeBase(
   articles: ArticleSummary[],
   width: number,
   height: number,
   options: {
     chapterFilter?: string | null;
-    focusArticleNum?: string | null;
     directionFilter?: GenomeDirectionFilter;
-    maxBackgroundArcs?: number;
   } = {},
-): ArticleGenomeResult {
+): ArticleGenomeBase {
+  const uniqueArticles = deduplicateArticles(articles);
   const chapterNames: string[] = [];
   const seenChapters = new Set<string>();
-  for (const art of articles) {
+  for (const art of uniqueArticles) {
     const ch = extractChapterLabel(art.hierarchy_path);
     if (!seenChapters.has(ch)) {
       seenChapters.add(ch);
@@ -464,17 +576,17 @@ export function buildArticleGenome(
   }
 
   const chapterFilter = options.chapterFilter ?? null;
-  const filtered =
-    chapterFilter && seenChapters.has(chapterFilter)
-      ? articles.filter((a) => extractChapterLabel(a.hierarchy_path) === chapterFilter)
-      : articles;
+  const isChapterFiltered = Boolean(chapterFilter && seenChapters.has(chapterFilter));
+  const filtered = isChapterFiltered
+    ? uniqueArticles.filter((a) => extractChapterLabel(a.hierarchy_path) === chapterFilter)
+    : uniqueArticles;
 
   const axisY = Math.round(height * 0.52);
   if (filtered.length === 0) {
     return {
       axisY,
       bars: [],
-      arcs: [],
+      candidateArcs: [],
       chapterSpans: [],
       chapterNames,
       stats: {
@@ -493,19 +605,17 @@ export function buildArticleGenome(
   const barW = Math.max(1.5, Math.min(12, (usableW / Math.max(1, n)) * 0.72));
   const indexByNum = new Map<string, number>();
   filtered.forEach((art, idx) => {
-    if (!indexByNum.has(art.article_num)) {
-      indexByNum.set(art.article_num, idx);
-    }
+    indexByNum.set(art.article_num, idx);
   });
 
-  const inDeg = new Map<string, number>();
+  const computedInDeg = new Map<string, number>();
   const outDeg = new Map<string, number>();
   for (const art of filtered) {
-    inDeg.set(art.article_num, art.inbound_references.length);
+    computedInDeg.set(art.article_num, 0);
     outDeg.set(art.article_num, 0);
   }
 
-  const candidateArcs: {
+  const rawArcs: {
     id: string;
     sourceNum: string;
     targetNum: string;
@@ -513,10 +623,8 @@ export function buildArticleGenome(
     targetIdx: number;
     direction: 'forward' | 'backward';
     spanRatio: number;
-    isFocused: boolean;
   }[] = [];
   const seenEdge = new Set<string>();
-  const focusArticleNum = options.focusArticleNum ?? null;
   let forwardArcCount = 0;
   let backwardArcCount = 0;
 
@@ -535,11 +643,9 @@ export function buildArticleGenome(
       else backwardArcCount += 1;
 
       outDeg.set(art.article_num, (outDeg.get(art.article_num) ?? 0) + 1);
-      const isFocused =
-        Boolean(focusArticleNum) &&
-        (art.article_num === focusArticleNum || targetNum === focusArticleNum);
+      computedInDeg.set(targetNum, (computedInDeg.get(targetNum) ?? 0) + 1);
       const spanRatio = Math.abs(tIdx - sIdx) / Math.max(1, n - 1);
-      candidateArcs.push({
+      rawArcs.push({
         id: edgeId,
         sourceNum: art.article_num,
         targetNum,
@@ -547,7 +653,6 @@ export function buildArticleGenome(
         targetIdx: tIdx,
         direction,
         spanRatio,
-        isFocused,
       });
     }
   });
@@ -560,22 +665,28 @@ export function buildArticleGenome(
   const chapterSpans: GenomeChapterSpan[] = [];
   let prevChapter = '';
   let spanStartX = padX;
+  let prevX = padX;
 
   filtered.forEach((art, idx) => {
     const ch = extractChapterLabel(art.hierarchy_path);
     const x = xForIndex(idx);
     if (idx === 0) {
       prevChapter = ch;
-      spanStartX = x;
+      spanStartX = padX;
     } else if (ch !== prevChapter) {
-      chapterSpans.push({ label: prevChapter, startX: spanStartX, endX: x });
+      const midX = (prevX + x) / 2;
+      chapterSpans.push({ label: prevChapter, startX: spanStartX, endX: midX });
       prevChapter = ch;
-      spanStartX = x;
+      spanStartX = midX;
     }
+    prevX = x;
 
     const branch = isBranchArticle(art.article_num);
     if (branch) branchCount += 1;
-    const inCount = inDeg.get(art.article_num) ?? 0;
+    const computedIn = computedInDeg.get(art.article_num) ?? 0;
+    const inCount = isChapterFiltered
+      ? computedIn
+      : Math.max(computedIn, art.inbound_references.length);
     const outCount = outDeg.get(art.article_num) ?? 0;
     const extCount = art.external_references?.length ?? 0;
     const defCount = art.defined_terms.length;
@@ -613,41 +724,33 @@ export function buildArticleGenome(
   }
 
   const directionFilter = options.directionFilter ?? 'both';
-  const maxBackgroundArcs = options.maxBackgroundArcs ?? 260;
-  const directional = candidateArcs.filter(
-    (arc) => directionFilter === 'both' || arc.direction === directionFilter,
-  );
-  const focusedArcs = directional.filter((arc) => arc.isFocused);
-  const bgArcs = directional
-    .filter((arc) => !arc.isFocused)
-    .sort((a, b) => b.spanRatio - a.spanRatio || a.id.localeCompare(b.id))
-    .slice(0, maxBackgroundArcs);
-
   const maxUp = Math.max(40, axisY - 46);
   const maxDown = Math.max(40, height - axisY - 46);
-  const arcs: GenomeArc[] = [...bgArcs, ...focusedArcs].map((arc) => {
-    const sx = xForIndex(arc.sourceIdx);
-    const tx = xForIndex(arc.targetIdx);
-    const mx = (sx + tx) / 2;
-    const ctrlY =
-      arc.direction === 'forward'
-        ? axisY - (22 + Math.sqrt(arc.spanRatio) * (maxUp - 22))
-        : axisY + (22 + Math.sqrt(arc.spanRatio) * (maxDown - 22));
-    return {
-      id: arc.id,
-      sourceNum: arc.sourceNum,
-      targetNum: arc.targetNum,
-      direction: arc.direction,
-      path: `M ${sx.toFixed(1)} ${axisY} Q ${mx.toFixed(1)} ${ctrlY.toFixed(1)} ${tx.toFixed(1)} ${axisY}`,
-      isFocused: arc.isFocused,
-      spanRatio: arc.spanRatio,
-    };
-  });
+
+  const candidateArcs: GenomeCandidateArc[] = rawArcs
+    .filter((arc) => directionFilter === 'both' || arc.direction === directionFilter)
+    .map((arc) => {
+      const sx = xForIndex(arc.sourceIdx);
+      const tx = xForIndex(arc.targetIdx);
+      const mx = (sx + tx) / 2;
+      const ctrlY =
+        arc.direction === 'forward'
+          ? axisY - (22 + Math.sqrt(arc.spanRatio) * (maxUp - 22))
+          : axisY + (22 + Math.sqrt(arc.spanRatio) * (maxDown - 22));
+      return {
+        id: arc.id,
+        sourceNum: arc.sourceNum,
+        targetNum: arc.targetNum,
+        direction: arc.direction,
+        path: `M ${sx.toFixed(1)} ${axisY} Q ${mx.toFixed(1)} ${ctrlY.toFixed(1)} ${tx.toFixed(1)} ${axisY}`,
+        spanRatio: arc.spanRatio,
+      };
+    });
 
   return {
     axisY,
     bars,
-    arcs,
+    candidateArcs,
     chapterSpans,
     chapterNames,
     stats: {
@@ -660,13 +763,69 @@ export function buildArticleGenome(
   };
 }
 
-const CASCADE_TIERS = [
-  { tier: 0, label: '憲法', color: '#f43f5e' },
-  { tier: 1, label: '法律', color: '#38bdf8' },
-  { tier: 2, label: '政令・勅令', color: '#f59e0b' },
-  { tier: 3, label: '府省令', color: '#10b981' },
-  { tier: 4, label: '規則・その他', color: '#a78bfa' },
-] as const;
+/**
+ * ベース計算済みの候補アーチに対してフォーカス条文を適用し、描画用アーチ配列を返す。
+ * フォーカス該当アーチは全て保持し、背景アーチは上限件数まで長いスパン順に抽出する。
+ */
+export function projectGenomeArcs(
+  base: ArticleGenomeBase,
+  focusArticleNum: string | null,
+  maxBackgroundArcs = 260,
+): GenomeArc[] {
+  const focusedArcs: GenomeArc[] = [];
+  const bgCandidates: GenomeCandidateArc[] = [];
+
+  for (const arc of base.candidateArcs) {
+    const isFocused =
+      Boolean(focusArticleNum) &&
+      (arc.sourceNum === focusArticleNum || arc.targetNum === focusArticleNum);
+    if (isFocused) {
+      focusedArcs.push({ ...arc, isFocused: true });
+    } else {
+      bgCandidates.push(arc);
+    }
+  }
+
+  bgCandidates.sort((a, b) => b.spanRatio - a.spanRatio || a.id.localeCompare(b.id));
+  const bgArcs: GenomeArc[] = bgCandidates
+    .slice(0, Math.max(0, maxBackgroundArcs))
+    .map((arc) => ({ ...arc, isFocused: false }));
+
+  return [...bgArcs, ...focusedArcs];
+}
+
+/**
+ * 条文の法定順序を保持したまま、前方・後方参照アーチと枝番条文の分布（条文ゲノム / Arc Diagram）を構築する。
+ */
+export function buildArticleGenome(
+  articles: ArticleSummary[],
+  width: number,
+  height: number,
+  options: {
+    chapterFilter?: string | null;
+    focusArticleNum?: string | null;
+    directionFilter?: GenomeDirectionFilter;
+    maxBackgroundArcs?: number;
+  } = {},
+): ArticleGenomeResult {
+  const base = buildArticleGenomeBase(articles, width, height, {
+    chapterFilter: options.chapterFilter,
+    directionFilter: options.directionFilter,
+  });
+  const arcs = projectGenomeArcs(
+    base,
+    options.focusArticleNum ?? null,
+    options.maxBackgroundArcs ?? 260,
+  );
+  return {
+    axisY: base.axisY,
+    bars: base.bars,
+    arcs,
+    chapterSpans: base.chapterSpans,
+    chapterNames: base.chapterNames,
+    stats: base.stats,
+  };
+}
 
 export function lawTypeToCascadeTier(lawType: string): number {
   if (lawType === '憲法') return 0;
@@ -687,13 +846,13 @@ export function buildLawCascadeLayout(
   options: { includeSameTier?: boolean } = {},
 ): LawCascadeResult {
   const includeSameTier = Boolean(options.includeSameTier);
-  const colCount = CASCADE_TIERS.length;
+  const colCount = CASCADE_TIER_DEFINITIONS.length;
   const padX = 24;
   const usableW = Math.max(200, width - padX * 2);
   const colStep = usableW / colCount;
   const nodeWidth = Math.max(110, Math.min(156, colStep - 34));
 
-  const tiers: CascadeTierSpec[] = CASCADE_TIERS.map((t, idx) => ({
+  const tiers: CascadeTierSpec[] = CASCADE_TIER_DEFINITIONS.map((t, idx) => ({
     tier: t.tier,
     label: t.label,
     color: t.color,
@@ -708,6 +867,7 @@ export function buildLawCascadeLayout(
       links: [],
       focusedLawId: null,
       fallbackToGlobal: false,
+      hiddenSameTierCount: 0,
       stats: { nodeCount: 0, linkCount: 0, totalWeight: 0 },
     };
   }
@@ -729,14 +889,22 @@ export function buildLawCascadeLayout(
   const useFocus = Boolean(focusNode && focusEdges.length > 0);
   const fallbackToGlobal = Boolean(focusLawId && !useFocus);
   const selectedIds = new Set<string>();
+  const hiddenSameTierKeys = new Set<string>();
   const MAX_PER_TIER = 10;
 
   if (useFocus && focusNode) {
     selectedIds.add(focusNode.law_id);
+    const focusTier = lawTypeToCascadeTier(focusNode.law_type);
     const neighborWeight = new Map<string, number>();
     for (const e of focusEdges) {
       const other = e.source === focusNode.law_id ? e.target : e.source;
-      if (!nodeById.has(other) || other === focusNode.law_id) continue;
+      const otherNode = nodeById.get(other);
+      if (!otherNode || other === focusNode.law_id) continue;
+      const otherTier = lawTypeToCascadeTier(otherNode.law_type);
+      if (!includeSameTier && otherTier === focusTier) {
+        hiddenSameTierKeys.add(`${e.source}=>${e.target}`);
+        continue;
+      }
       neighborWeight.set(other, (neighborWeight.get(other) ?? 0) + e.weight);
     }
     const perTierCount = new Map<number, number>();
@@ -765,7 +933,7 @@ export function buildLawCascadeLayout(
     }
   }
 
-  const tierBuckets: MacroGraphNode[][] = CASCADE_TIERS.map(() => []);
+  const tierBuckets: MacroGraphNode[][] = CASCADE_TIER_DEFINITIONS.map(() => []);
   for (const id of selectedIds) {
     const n = nodeById.get(id);
     if (!n) continue;
@@ -785,14 +953,24 @@ export function buildLawCascadeLayout(
     );
     if (bucket.length === 0) return;
 
-    const gap = Math.max(6, Math.min(12, Math.floor(usableH / (bucket.length * 4))));
+    const gap =
+      bucket.length <= 1 ? 0 : Math.max(4, Math.min(12, Math.floor(usableH / (bucket.length * 4))));
+    const totalGap = gap * (bucket.length - 1);
+    const availableForNodes = Math.max(1, usableH - totalGap);
     const rawHeights = bucket.map((n) =>
       Math.max(24, Math.min(46, 20 + Math.round(Math.log1p(n.in_weight + n.out_weight) * 3.2))),
     );
-    const totalRaw = rawHeights.reduce((a, b) => a + b, 0) + gap * (bucket.length - 1);
-    const scale = totalRaw > usableH ? (usableH - gap * (bucket.length - 1)) / Math.max(1, rawHeights.reduce((a, b) => a + b, 0)) : 1;
-    const finalHeights = rawHeights.map((h) => Math.max(18, h * scale));
-    const totalH = finalHeights.reduce((a, b) => a + b, 0) + gap * (bucket.length - 1);
+    const rawSum = rawHeights.reduce((a, b) => a + b, 0);
+    const totalRaw = rawSum + totalGap;
+    const scale = totalRaw > usableH ? availableForNodes / Math.max(1, rawSum) : 1;
+    const minNodeH = Math.min(18, Math.max(8, availableForNodes / bucket.length));
+    let finalHeights = rawHeights.map((h) => Math.max(minNodeH, h * scale));
+    const finalNodeSum = finalHeights.reduce((a, b) => a + b, 0);
+    if (finalNodeSum > availableForNodes) {
+      const norm = availableForNodes / finalNodeSum;
+      finalHeights = finalHeights.map((h) => h * norm);
+    }
+    const totalH = finalHeights.reduce((a, b) => a + b, 0) + totalGap;
     let y = topY + Math.max(0, (usableH - totalH) / 2);
 
     const tierSpec = tiers[tierIdx];
@@ -825,17 +1003,29 @@ export function buildLawCascadeLayout(
       const src = placedById.get(e.source);
       const tgt = placedById.get(e.target);
       if (!src || !tgt || src.lawId === tgt.lawId) return false;
-      if (!includeSameTier && src.tier === tgt.tier) return false;
+      if (!includeSameTier && src.tier === tgt.tier) {
+        hiddenSameTierKeys.add(`${e.source}=>${e.target}`);
+        return false;
+      }
       return true;
     })
     .sort((a, b) => {
-      const aFocus = useFocus && focusNode && (a.source === focusNode.law_id || a.target === focusNode.law_id) ? 1 : 0;
-      const bFocus = useFocus && focusNode && (b.source === focusNode.law_id || b.target === focusNode.law_id) ? 1 : 0;
+      const aFocus =
+        useFocus && focusNode && (a.source === focusNode.law_id || a.target === focusNode.law_id)
+          ? 1
+          : 0;
+      const bFocus =
+        useFocus && focusNode && (b.source === focusNode.law_id || b.target === focusNode.law_id)
+          ? 1
+          : 0;
       return bFocus - aFocus || b.weight - a.weight;
     })
     .slice(0, 80);
 
-  const maxWeight = Math.max(1, ...eligibleEdges.map((e) => e.weight));
+  let maxWeight = 1;
+  for (const e of eligibleEdges) {
+    if (e.weight > maxWeight) maxWeight = e.weight;
+  }
   let totalWeight = 0;
 
   const links: CascadeLink[] = eligibleEdges.map((edge) => {
@@ -849,8 +1039,11 @@ export function buildLawCascadeLayout(
 
     let path: string;
     if (isSameTier) {
-      const loopX = src.x + src.width + 24;
-      path = `M ${src.x + src.width} ${srcCy.toFixed(1)} C ${loopX} ${srcCy.toFixed(1)}, ${loopX} ${tgtCy.toFixed(1)}, ${tgt.x + tgt.width} ${tgtCy.toFixed(1)}`;
+      const isRightmostTier = src.tier === colCount - 1;
+      const sx = isRightmostTier ? src.x : src.x + src.width;
+      const tx = isRightmostTier ? tgt.x : tgt.x + tgt.width;
+      const loopX = isRightmostTier ? src.x - 24 : src.x + src.width + 24;
+      path = `M ${sx.toFixed(1)} ${srcCy.toFixed(1)} C ${loopX.toFixed(1)} ${srcCy.toFixed(1)}, ${loopX.toFixed(1)} ${tgtCy.toFixed(1)}, ${tx.toFixed(1)} ${tgtCy.toFixed(1)}`;
     } else {
       const leftToRight = src.tier < tgt.tier;
       const sx = leftToRight ? src.x + src.width : src.x;
@@ -859,7 +1052,10 @@ export function buildLawCascadeLayout(
       path = `M ${sx.toFixed(1)} ${srcCy.toFixed(1)} C ${(sx + dx).toFixed(1)} ${srcCy.toFixed(1)}, ${(tx - dx).toFixed(1)} ${tgtCy.toFixed(1)}, ${tx.toFixed(1)} ${tgtCy.toFixed(1)}`;
     }
 
-    const strokeWidth = Math.max(1.5, Math.min(14, 1.5 + Math.sqrt(edge.weight / maxWeight) * 12.5));
+    const strokeWidth = Math.max(
+      1.5,
+      Math.min(14, 1.5 + Math.sqrt(Math.max(0, edge.weight) / maxWeight) * 12.5),
+    );
     const isFocusEdge = Boolean(
       useFocus && focusNode && (src.lawId === focusNode.law_id || tgt.lawId === focusNode.law_id),
     );
@@ -884,6 +1080,7 @@ export function buildLawCascadeLayout(
     links,
     focusedLawId: useFocus && focusNode ? focusNode.law_id : null,
     fallbackToGlobal,
+    hiddenSameTierCount: includeSameTier ? 0 : hiddenSameTierKeys.size,
     stats: {
       nodeCount: nodes.length,
       linkCount: links.length,

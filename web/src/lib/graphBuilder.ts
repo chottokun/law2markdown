@@ -1,4 +1,7 @@
 import type { ArticleSummary, ExternalInboundHit, MacroGraphData } from './types';
+import { formatShortArticleLabel } from './vizTheme';
+
+export { formatShortArticleLabel };
 
 export type GraphNodeKind = 'focus' | 'local' | 'ext-out' | 'ext-in' | 'macro';
 export type GraphEdgeKind = 'local' | 'ext-out' | 'ext-in' | 'macro';
@@ -27,6 +30,7 @@ export interface GraphEdgeElement {
     target: string;
     kind?: GraphEdgeKind;
     weight?: number;
+    edgeWidth?: number;
   };
 }
 
@@ -72,12 +76,6 @@ export function extractEraFromLawNum(lawNum: string): string {
   return 'その他';
 }
 
-function formatShortArticleLabel(articleNum: string): string {
-  const parts = articleNum.split('_');
-  if (parts.length === 1) return `第${parts[0]}条`;
-  return `第${parts[0]}条の${parts.slice(1).join('の')}`;
-}
-
 export interface ParsedExternalRef {
   raw: string;
   lawId: string;
@@ -115,6 +113,29 @@ export function parseExternalReference(
   const lawLabel = lawTitleMap?.get(lawId) ?? lawId;
   const label = articleNum ? `${lawLabel} ${formatShortArticleLabel(articleNum)}` : lawLabel;
   return { raw, lawId, articleNum, label };
+}
+
+/**
+ * 同一法令内の条文リストに有効な参照エッジ（自己参照を除く）が1本以上存在するかを高速判定する。
+ */
+export function hasIntraLawEdges(articles: ArticleSummary[]): boolean {
+  const knownIds = new Set<string>();
+  for (const art of articles) {
+    const id = art.article_num.trim();
+    if (id) knownIds.add(id);
+  }
+  if (knownIds.size < 2) return false;
+  for (const art of articles) {
+    const src = art.article_num.trim();
+    if (!src) continue;
+    for (const ref of art.outbound_references) {
+      const targetNum = parseRefArticleKey(ref);
+      if (targetNum && targetNum !== src && knownIds.has(targetNum)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 /**
@@ -197,6 +218,7 @@ export function buildLawGraphElements(
         outDegree: outDeg,
         size,
         definedTermCount: art.defined_terms.length,
+        kind: 'local',
       },
     });
   }
@@ -416,20 +438,45 @@ export function buildMacroGraphElements(
     });
   }
 
-  const edges: GraphEdgeElement[] = macro.edges
+  const filteredEdges = macro.edges
     .filter((e) => keptIds.has(e.source) && keptIds.has(e.target) && e.source !== e.target)
-    .slice(0, 350)
-    .map((e) => ({
-      data: {
-        id: `macro:${e.source}=>${e.target}`,
-        source: e.source,
-        target: e.target,
-        kind: 'macro',
-        weight: e.weight,
-      },
-    }));
+    .sort(
+      (a, b) =>
+        b.weight - a.weight ||
+        a.source.localeCompare(b.source) ||
+        a.target.localeCompare(b.target),
+    )
+    .slice(0, 350);
 
-  const topNode = macro.nodes[0];
+  let maxWeight = 1;
+  for (const e of filteredEdges) {
+    if (e.weight > maxWeight) maxWeight = e.weight;
+  }
+
+  const edges: GraphEdgeElement[] = filteredEdges.map((e) => ({
+    data: {
+      id: `macro:${e.source}=>${e.target}`,
+      source: e.source,
+      target: e.target,
+      kind: 'macro',
+      weight: e.weight,
+      edgeWidth: Math.max(1.2, Math.min(6, 1.2 + Math.sqrt(Math.max(0, e.weight) / maxWeight) * 4.8)),
+    },
+  }));
+
+  let topHubNode: GraphNodeElement | null = null;
+  for (const n of nodes) {
+    if (n.data.inDegree <= 0) continue;
+    if (
+      !topHubNode ||
+      n.data.inDegree > topHubNode.data.inDegree ||
+      (n.data.inDegree === topHubNode.data.inDegree &&
+        n.data.id.localeCompare(topHubNode.data.id) < 0)
+    ) {
+      topHubNode = n;
+    }
+  }
+
   return {
     nodes,
     edges,
@@ -437,11 +484,11 @@ export function buildMacroGraphElements(
       nodeCount: nodes.length,
       totalNodeCount: macro.nodes.length,
       edgeCount: edges.length,
-      topHub: topNode
+      topHub: topHubNode
         ? {
-            article_num: topNode.law_id,
-            title: topNode.law_title,
-            inDegree: topNode.in_weight,
+            article_num: topHubNode.data.id,
+            title: topHubNode.data.label,
+            inDegree: topHubNode.data.inDegree,
           }
         : null,
     },
