@@ -1,10 +1,16 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { ArticleSummary } from '../lib/types';
 import {
-  buildArticleGenome,
+  buildArticleGenomeBase,
   type GenomeBar,
   type GenomeDirectionFilter,
+  projectGenomeArcs,
 } from '../lib/vizLayouts';
+import {
+  GENOME_BAR_COLORS,
+  GENOME_LEGEND_ITEMS,
+  truncateForSvgWidth,
+} from '../lib/vizTheme';
 
 interface ArticleGenomeViewProps {
   articles: ArticleSummary[];
@@ -14,14 +20,8 @@ interface ArticleGenomeViewProps {
 
 const SVG_W = 960;
 const SVG_H = 500;
-
-const BAR_COLORS: Record<GenomeBar['kind'], string> = {
-  branch: '#f43f5e',
-  hub: '#f59e0b',
-  external: '#10b981',
-  defined: '#a78bfa',
-  normal: '#38bdf8',
-};
+const PAD_X = 28;
+const USABLE_W = SVG_W - PAD_X * 2;
 
 export function ArticleGenomeView({
   articles,
@@ -37,21 +37,30 @@ export function ArticleGenomeView({
     setHoveredBar(null);
   }, [articles]);
 
-  const activeFocus = hoveredBar?.articleNum ?? focusedArticleNum;
-  const genome = useMemo(
+  const genomeBase = useMemo(
     () =>
-      buildArticleGenome(articles, SVG_W, SVG_H, {
+      buildArticleGenomeBase(articles, SVG_W, SVG_H, {
         chapterFilter,
-        focusArticleNum: activeFocus,
         directionFilter,
       }),
-    [articles, chapterFilter, activeFocus, directionFilter],
+    [articles, chapterFilter, directionFilter],
+  );
+
+  const activeFocus = hoveredBar?.articleNum ?? focusedArticleNum;
+  const arcs = useMemo(
+    () => projectGenomeArcs(genomeBase, activeFocus),
+    [genomeBase, activeFocus],
+  );
+
+  const slotHitWidth = Math.max(
+    6,
+    Math.min(18, USABLE_W / Math.max(1, genomeBase.bars.length)),
   );
 
   return (
     <div className="viz-stage">
       <div className="viz-subbar">
-        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+        <div className="viz-controls-row">
           <select
             className="select-box"
             aria-label="条文ゲノム章フィルタ"
@@ -59,7 +68,7 @@ export function ArticleGenomeView({
             onChange={(e) => setChapterFilter(e.target.value || null)}
           >
             <option value="">すべての編・章 ({articles.length}条)</option>
-            {genome.chapterNames.map((ch) => (
+            {genomeBase.chapterNames.map((ch) => (
               <option key={ch} value={ch}>
                 {ch}
               </option>
@@ -67,13 +76,14 @@ export function ArticleGenomeView({
           </select>
 
           <div
-            className="segmented"
-            style={{ display: 'inline-grid', gridTemplateColumns: 'repeat(3, auto)', width: 'auto' }}
+            className="segmented viz-segmented-3"
+            role="group"
             aria-label="参照アーチ方向フィルタ"
           >
             <button
               type="button"
               className={directionFilter === 'both' ? 'active' : ''}
+              aria-pressed={directionFilter === 'both'}
               onClick={() => setDirectionFilter('both')}
             >
               両方
@@ -81,6 +91,7 @@ export function ArticleGenomeView({
             <button
               type="button"
               className={directionFilter === 'forward' ? 'active' : ''}
+              aria-pressed={directionFilter === 'forward'}
               onClick={() => setDirectionFilter('forward')}
             >
               前方
@@ -88,6 +99,7 @@ export function ArticleGenomeView({
             <button
               type="button"
               className={directionFilter === 'backward' ? 'active' : ''}
+              aria-pressed={directionFilter === 'backward'}
               onClick={() => setDirectionFilter('backward')}
             >
               後方
@@ -97,10 +109,10 @@ export function ArticleGenomeView({
 
         <div className="chip-row">
           <span className="chip rose">
-            枝番条文: {genome.stats.branchCount}条 ({genome.stats.branchRate}%)
+            枝番条文: {genomeBase.stats.branchCount}条 ({genomeBase.stats.branchRate}%)
           </span>
-          <span className="chip active">前方参照: {genome.stats.forwardArcCount}</span>
-          <span className="chip amber">後方参照: {genome.stats.backwardArcCount}</span>
+          <span className="chip active">前方参照: {genomeBase.stats.forwardArcCount}</span>
+          <span className="chip amber">後方参照: {genomeBase.stats.backwardArcCount}</span>
         </div>
       </div>
 
@@ -112,40 +124,43 @@ export function ArticleGenomeView({
           aria-label="条文ゲノム Arc Diagram"
         >
           {/* Chapter alternating background bands */}
-          {genome.chapterSpans.map((span, idx) => (
-            <g key={`${span.label}-${idx}`}>
-              <rect
-                x={span.startX}
-                y={genome.axisY - 24}
-                width={Math.max(0, span.endX - span.startX)}
-                height={48}
-                fill={idx % 2 === 0 ? 'rgba(51, 65, 85, 0.25)' : 'rgba(15, 23, 42, 0.12)'}
-              />
-              {span.endX - span.startX >= 64 && (
-                <text
-                  x={(span.startX + span.endX) / 2}
-                  y={genome.axisY + 46}
-                  textAnchor="middle"
-                  fill="#64748b"
-                  fontSize={9.5}
-                >
-                  {span.label.length > 10 ? `${span.label.slice(0, 10)}…` : span.label}
-                </text>
-              )}
-            </g>
-          ))}
+          {genomeBase.chapterSpans.map((span, idx) => {
+            const spanW = Math.max(0, span.endX - span.startX);
+            return (
+              <g key={`${span.label}-${idx}`}>
+                <rect
+                  x={span.startX}
+                  y={genomeBase.axisY - 24}
+                  width={spanW}
+                  height={48}
+                  fill={idx % 2 === 0 ? 'rgba(51, 65, 85, 0.25)' : 'rgba(15, 23, 42, 0.12)'}
+                />
+                {spanW >= 56 && (
+                  <text
+                    x={(span.startX + span.endX) / 2}
+                    y={genomeBase.axisY + 46}
+                    textAnchor="middle"
+                    fill="#64748b"
+                    fontSize={9.5}
+                  >
+                    {truncateForSvgWidth(span.label, spanW - 8, 9.5)}
+                  </text>
+                )}
+              </g>
+            );
+          })}
 
           {/* Axis labels */}
-          <text x={28} y={24} fill="#7dd3fc" fontSize={10.5} fontWeight={600}>
+          <text x={PAD_X} y={24} fill="#7dd3fc" fontSize={10.5} fontWeight={600}>
             ▲ 前方参照（後の条文への先読み・準用）
           </text>
-          <text x={28} y={SVG_H - 14} fill="#fcd34d" fontSize={10.5} fontWeight={600}>
+          <text x={PAD_X} y={SVG_H - 14} fill="#fcd34d" fontSize={10.5} fontWeight={600}>
             ▼ 後方参照（総則・定義など前の条文への戻り参照）
           </text>
 
           {/* Reference arcs */}
-          <g fill="none">
-            {genome.arcs.map((arc) => {
+          <g fill="none" pointerEvents="none">
+            {arcs.map((arc) => {
               const stroke = arc.direction === 'forward' ? '#38bdf8' : '#f59e0b';
               const opacity = arc.isFocused ? 0.92 : activeFocus ? 0.08 : 0.24;
               return (
@@ -163,35 +178,34 @@ export function ArticleGenomeView({
           {/* Baseline */}
           <line
             x1={24}
-            y1={genome.axisY}
+            y1={genomeBase.axisY}
             x2={SVG_W - 24}
-            y2={genome.axisY}
+            y2={genomeBase.axisY}
             stroke="rgba(148, 163, 184, 0.45)"
             strokeWidth={1}
           />
 
           {/* Article bars in statutory order */}
-          {genome.bars.map((bar) => {
+          {genomeBase.bars.map((bar) => {
             const isSelected = bar.articleNum === focusedArticleNum;
-            const color = BAR_COLORS[bar.kind];
+            const color = GENOME_BAR_COLORS[bar.kind];
+            const hitW = Math.max(bar.width, slotHitWidth);
+            const barOpacity =
+              activeFocus && !isSelected && hoveredBar?.articleNum !== bar.articleNum ? 0.72 : 1;
+            const barTooltip = `${bar.title}（被参照 ${bar.inDegree} / 参照 ${bar.outDegree} / 他法令 ${bar.externalCount}${bar.isBranch ? ' ・枝番' : ''}）`;
             return (
-              <rect
+              <g
                 key={bar.articleNum}
                 role="button"
                 tabIndex={0}
                 aria-label={`${bar.title} をフォーカス`}
-                x={bar.x - bar.width / 2}
-                y={genome.axisY - bar.height / 2}
-                width={bar.width}
-                height={bar.height}
-                rx={Math.min(2, bar.width / 2)}
-                fill={isSelected ? '#ffffff' : color}
-                stroke={isSelected ? '#38bdf8' : 'none'}
-                strokeWidth={isSelected ? 1.5 : 0}
-                opacity={activeFocus && !isSelected && hoveredBar?.articleNum !== bar.articleNum ? 0.72 : 1}
-                style={{ cursor: 'pointer' }}
+                className="viz-interactive"
                 onMouseEnter={() => setHoveredBar(bar)}
                 onMouseLeave={() => setHoveredBar(null)}
+                onFocus={() => setHoveredBar(bar)}
+                onBlur={() =>
+                  setHoveredBar((prev) => (prev?.articleNum === bar.articleNum ? null : prev))
+                }
                 onClick={() => onSelectArticle(bar.articleNum)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
@@ -199,7 +213,28 @@ export function ArticleGenomeView({
                     onSelectArticle(bar.articleNum);
                   }
                 }}
-              />
+              >
+                <title>{barTooltip}</title>
+                <rect
+                  x={bar.x - hitW / 2}
+                  y={genomeBase.axisY - 18}
+                  width={hitW}
+                  height={36}
+                  fill="transparent"
+                />
+                <rect
+                  x={bar.x - bar.width / 2}
+                  y={genomeBase.axisY - bar.height / 2}
+                  width={bar.width}
+                  height={bar.height}
+                  rx={Math.min(2, bar.width / 2)}
+                  fill={isSelected ? '#ffffff' : color}
+                  stroke={isSelected ? '#38bdf8' : 'none'}
+                  strokeWidth={isSelected ? 1.5 : 0}
+                  opacity={barOpacity}
+                  pointerEvents="none"
+                />
+              </g>
             );
           })}
         </svg>
@@ -207,21 +242,11 @@ export function ArticleGenomeView({
 
       <div className="viz-footer">
         <div className="viz-legend">
-          <span>
-            <i style={{ background: BAR_COLORS.normal }} /> 通常
-          </span>
-          <span>
-            <i style={{ background: BAR_COLORS.branch }} /> 枝番（改正追加）
-          </span>
-          <span>
-            <i style={{ background: BAR_COLORS.hub }} /> 被参照ハブ
-          </span>
-          <span>
-            <i style={{ background: BAR_COLORS.external }} /> 他法令参照
-          </span>
-          <span>
-            <i style={{ background: BAR_COLORS.defined }} /> 用語定義
-          </span>
+          {GENOME_LEGEND_ITEMS.map((item) => (
+            <span key={item.kind}>
+              <i style={{ background: item.color }} /> {item.label}
+            </span>
+          ))}
         </div>
         <div className="viz-tooltip">
           {hoveredBar ? (
@@ -229,7 +254,8 @@ export function ArticleGenomeView({
               <strong>{hoveredBar.title}</strong>
               <span className="viz-sep">｜</span>
               <span>
-                被参照 {hoveredBar.inDegree} / 参照 {hoveredBar.outDegree} / 他法令 {hoveredBar.externalCount}
+                被参照 {hoveredBar.inDegree} / 参照 {hoveredBar.outDegree} / 他法令{' '}
+                {hoveredBar.externalCount}
                 {hoveredBar.isBranch ? ' ・枝番' : ''}
               </span>
             </>
