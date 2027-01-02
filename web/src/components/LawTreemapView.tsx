@@ -1,24 +1,22 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useId, useMemo, useState, useEffect } from 'react';
 import type { ArticleSummary } from '../lib/types';
 import {
   buildLawTreemap,
   type TreemapMetric,
   type TreemapTile,
 } from '../lib/vizLayouts';
+import {
+  getTreemapMetricMeta,
+  sanitizeSvgId,
+  TREEMAP_METRICS,
+  truncateForSvgWidth,
+} from '../lib/vizTheme';
 
 interface LawTreemapViewProps {
   articles: ArticleSummary[];
   selectedArticleNum: string | null;
   onSelectArticle: (articleNum: string) => void;
 }
-
-const METRIC_OPTIONS: { key: TreemapMetric; label: string; unit: string; colorRgb: string }[] = [
-  { key: 'inbound', label: '被参照ハブ', unit: '件', colorRgb: '245, 158, 11' },
-  { key: 'outbound', label: '参照元', unit: '件', colorRgb: '56, 189, 248' },
-  { key: 'external', label: '他法令参照', unit: '件', colorRgb: '16, 185, 129' },
-  { key: 'terms', label: '定義用語', unit: '語', colorRgb: '167, 139, 250' },
-  { key: 'branch', label: '枝番分布', unit: '%', colorRgb: '244, 63, 94' },
-];
 
 const SVG_W = 960;
 const SVG_H = 520;
@@ -28,6 +26,9 @@ export function LawTreemapView({
   selectedArticleNum,
   onSelectArticle,
 }: LawTreemapViewProps) {
+  const rawId = useId();
+  const svgPrefix = sanitizeSvgId(rawId);
+
   const [metric, setMetric] = useState<TreemapMetric>('inbound');
   const [chapterFilter, setChapterFilter] = useState<string | null>(null);
   const [hovered, setHovered] = useState<TreemapTile | null>(null);
@@ -37,7 +38,7 @@ export function LawTreemapView({
     setHovered(null);
   }, [articles]);
 
-  const metricMeta = METRIC_OPTIONS.find((m) => m.key === metric) ?? METRIC_OPTIONS[0];
+  const metricMeta = getTreemapMetricMeta(metric);
   const layout = useMemo(
     () => buildLawTreemap(articles, metric, SVG_W, SVG_H, chapterFilter),
     [articles, metric, chapterFilter],
@@ -59,26 +60,56 @@ export function LawTreemapView({
     return `${metricMeta.label}: ${tile.metricValue}${metricMeta.unit}`;
   };
 
+  const activateTile = (tile: TreemapTile) => {
+    if (tile.kind === 'chapter') {
+      setChapterFilter(tile.chapter);
+    } else if (tile.articleNum) {
+      onSelectArticle(tile.articleNum);
+    }
+  };
+
+  const scaleSummaryText =
+    metric === 'branch' && !layout.isChapterAggregated
+      ? layout.maxMetric > 0
+        ? '濃さ = 枝番条文（本条 / 枝番）'
+        : '濃さ = 枝番条文（枝番なし）'
+      : `濃さ = ${metricMeta.label}（最大 ${layout.maxMetric}${metricMeta.unit}）`;
+
   return (
-    <div className="viz-stage">
+    <div
+      className="viz-stage"
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') {
+          setHovered(null);
+          if (chapterFilter !== null) {
+            setChapterFilter(null);
+          }
+        }
+      }}
+    >
       <div className="viz-subbar">
         <div className="chip-row" role="group" aria-label="ヒートマップ指標">
-          {METRIC_OPTIONS.map((opt) => (
-            <button
-              key={opt.key}
-              type="button"
-              className={`chip ${metric === opt.key ? 'active' : ''}`}
-              onClick={() => setMetric(opt.key)}
-            >
-              {opt.label}
-            </button>
-          ))}
+          {TREEMAP_METRICS.map((opt) => {
+            const active = metric === opt.key;
+            return (
+              <button
+                key={opt.key}
+                type="button"
+                className={`chip ${active ? 'active' : ''}`}
+                aria-pressed={active}
+                onClick={() => setMetric(opt.key)}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
         </div>
 
         <div className="viz-breadcrumb">
           <button
             type="button"
             className={`chip ${chapterFilter === null ? 'active' : ''}`}
+            aria-pressed={chapterFilter === null}
             onClick={() => setChapterFilter(null)}
           >
             全体 ({articles.length}条)
@@ -102,9 +133,36 @@ export function LawTreemapView({
           role="img"
           aria-label="法令階層 Treemap ヒートマップ"
         >
+          <defs>
+            {!layout.isChapterAggregated &&
+              !chapterFilter &&
+              layout.chapters.map((ch, idx) =>
+                ch.headerHeight > 0 ? (
+                  <clipPath key={`clip-ch-${idx}`} id={`${svgPrefix}-ch-${idx}`}>
+                    <rect
+                      x={ch.x + 2}
+                      y={ch.y}
+                      width={Math.max(0, ch.width - 4)}
+                      height={ch.headerHeight}
+                    />
+                  </clipPath>
+                ) : null,
+              )}
+            {layout.tiles.map((tile, idx) => (
+              <clipPath key={`clip-tile-${idx}`} id={`${svgPrefix}-tile-${idx}`}>
+                <rect
+                  x={tile.x + 2}
+                  y={tile.y + 1}
+                  width={Math.max(0, tile.width - 4)}
+                  height={Math.max(0, tile.height - 2)}
+                />
+              </clipPath>
+            ))}
+          </defs>
+
           {!layout.isChapterAggregated &&
             !chapterFilter &&
-            layout.chapters.map((ch) => (
+            layout.chapters.map((ch, idx) => (
               <g key={`frame-${ch.label}`}>
                 <rect
                   x={ch.x}
@@ -116,56 +174,69 @@ export function LawTreemapView({
                   stroke="rgba(148, 163, 184, 0.25)"
                   strokeWidth={1}
                 />
-                {ch.width >= 68 && ch.height >= 42 && (
-                  <text
-                    x={ch.x + 6}
-                    y={ch.y + 12}
-                    fill="#cbd5e1"
-                    fontSize={10}
-                    fontWeight={600}
-                    style={{ cursor: chapterFilter ? 'default' : 'pointer' }}
-                    onClick={() => !chapterFilter && setChapterFilter(ch.label)}
+                {ch.headerHeight > 0 && (
+                  <g
+                    role="button"
+                    tabIndex={0}
+                    aria-label={`${ch.label} にドリルダウン`}
+                    className="viz-interactive"
+                    clipPath={`url(#${svgPrefix}-ch-${idx})`}
+                    onClick={() => setChapterFilter(ch.label)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setChapterFilter(ch.label);
+                      }
+                    }}
                   >
-                    {ch.label.length > 16 ? `${ch.label.slice(0, 16)}…` : ch.label} ({ch.articleCount})
-                  </text>
+                    <title>{`${ch.label} (${ch.articleCount}条) — クリックしてドリルダウン`}</title>
+                    <text
+                      x={ch.x + 6}
+                      y={ch.y + 12}
+                      fill="#cbd5e1"
+                      fontSize={10}
+                      fontWeight={600}
+                    >
+                      {truncateForSvgWidth(`${ch.label} (${ch.articleCount})`, ch.width - 12, 10)}
+                    </text>
+                  </g>
                 )}
               </g>
             ))}
 
-          {layout.tiles.map((tile) => {
+          {layout.tiles.map((tile, idx) => {
             const isSelected = tile.kind === 'article' && tile.articleNum === selectedArticleNum;
             const showLabel = tile.width >= 44 && tile.height >= 20;
             const showSub = tile.width >= 76 && tile.height >= 36;
-            const maxChars = Math.max(3, Math.floor(tile.width / 11));
-            const label =
-              tile.label.length > maxChars ? `${tile.label.slice(0, maxChars - 1)}…` : tile.label;
+            const labelFontSize = tile.kind === 'chapter' ? 11.5 : 10;
+            const label = truncateForSvgWidth(tile.label, tile.width - 12, labelFontSize);
+            const subLabel =
+              tile.kind === 'chapter'
+                ? `${tile.articleCount}条 / ${formatTileMetric(tile)}`
+                : formatTileMetric(tile);
+            const truncatedSub = truncateForSvgWidth(subLabel, tile.width - 12, 9.5);
             return (
               <g
                 key={tile.id}
                 role="button"
                 tabIndex={0}
-                aria-label={tile.kind === 'chapter' ? `${tile.label} を展開` : `${tile.title} を選択`}
-                style={{ cursor: 'pointer' }}
+                aria-label={
+                  tile.kind === 'chapter' ? `${tile.label} を展開` : `${tile.title} を選択`
+                }
+                className="viz-interactive"
                 onMouseEnter={() => setHovered(tile)}
                 onMouseLeave={() => setHovered(null)}
-                onClick={() => {
-                  if (tile.kind === 'chapter') {
-                    setChapterFilter(tile.chapter);
-                  } else if (tile.articleNum) {
-                    onSelectArticle(tile.articleNum);
-                  }
-                }}
+                onFocus={() => setHovered(tile)}
+                onBlur={() => setHovered((prev) => (prev?.id === tile.id ? null : prev))}
+                onClick={() => activateTile(tile)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
-                    if (tile.kind === 'chapter') {
-                      setChapterFilter(tile.chapter);
-                    } else if (tile.articleNum) {
-                      onSelectArticle(tile.articleNum);
-                    }
+                    activateTile(tile);
                   }
                 }}
               >
+                <title>{`${tile.title} — ${formatTileMetric(tile)}`}</title>
                 <rect
                   x={tile.x + 0.5}
                   y={tile.y + 0.5}
@@ -182,30 +253,30 @@ export function LawTreemapView({
                   }
                   strokeWidth={isSelected ? 2.2 : hovered?.id === tile.id ? 1.5 : 0.8}
                 />
-                {showLabel && (
-                  <text
-                    x={tile.x + 6}
-                    y={tile.y + 15}
-                    fill="#f8fafc"
-                    fontSize={tile.kind === 'chapter' ? 11.5 : 10}
-                    fontWeight={tile.kind === 'chapter' ? 700 : 500}
-                    pointerEvents="none"
-                  >
-                    {label}
-                  </text>
-                )}
-                {showSub && (
-                  <text
-                    x={tile.x + 6}
-                    y={tile.y + 30}
-                    fill="rgba(241, 245, 249, 0.85)"
-                    fontSize={9.5}
-                    pointerEvents="none"
-                  >
-                    {tile.kind === 'chapter'
-                      ? `${tile.articleCount}条 / ${formatTileMetric(tile)}`
-                      : formatTileMetric(tile)}
-                  </text>
+                {(showLabel || showSub) && (
+                  <g clipPath={`url(#${svgPrefix}-tile-${idx})`} pointerEvents="none">
+                    {showLabel && (
+                      <text
+                        x={tile.x + 6}
+                        y={tile.y + 15}
+                        fill="#f8fafc"
+                        fontSize={labelFontSize}
+                        fontWeight={tile.kind === 'chapter' ? 700 : 500}
+                      >
+                        {label}
+                      </text>
+                    )}
+                    {showSub && (
+                      <text
+                        x={tile.x + 6}
+                        y={tile.y + 30}
+                        fill="rgba(241, 245, 249, 0.85)"
+                        fontSize={9.5}
+                      >
+                        {truncatedSub}
+                      </text>
+                    )}
+                  </g>
                 )}
               </g>
             );
@@ -214,6 +285,20 @@ export function LawTreemapView({
       </div>
 
       <div className="viz-footer">
+        <div className="viz-scale-legend" aria-label="ヒートマップ濃淡スケール">
+          <span>0</span>
+          <span
+            className="viz-scale-swatch"
+            style={{
+              background: `linear-gradient(90deg, rgba(${metricMeta.colorRgb}, 0.14), rgba(${metricMeta.colorRgb}, 0.92))`,
+            }}
+          />
+          <span>
+            {metric === 'branch' && !layout.isChapterAggregated
+              ? '枝番'
+              : `${layout.maxMetric}${metricMeta.unit}`}
+          </span>
+        </div>
         <div className="viz-tooltip">
           {hovered ? (
             <>
@@ -228,11 +313,7 @@ export function LawTreemapView({
               )}
             </>
           ) : (
-            <span>
-              面積 = 条文数 / 濃さ = {metricMeta.label}（最大 {layout.maxMetric}
-              {metric === 'branch' && layout.isChapterAggregated ? '%' : metricMeta.unit === '%' ? '' : metricMeta.unit}
-              ）・タイルをクリックして詳細表示
-            </span>
+            <span>面積 = 条文数 / {scaleSummaryText}・タイルをクリックして詳細表示</span>
           )}
         </div>
       </div>

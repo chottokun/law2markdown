@@ -208,5 +208,46 @@ describe('AnalyticsTab interactive analytics & SQL drill-down', () => {
       expect(screen.getByRole('button', { name: '民法 (10%)' })).toBeInTheDocument();
     });
   });
+
+  it('filters bubble map by law type, displays plotted count and empty state, handles enrichment error, and exposes canvas aria labels', async () => {
+    fetchAnalyticsSummaryMock.mockResolvedValue(summary);
+    fetchLawComplexityMetricsMock.mockResolvedValue(fallbackComplexity);
+    enrichComplexityMetricsWithDuckDbMock.mockRejectedValue(new Error('集計タイムアウト'));
+
+    const onNotify = vi.fn();
+    render(
+      <AnalyticsTab catalog={catalog} onOpenLawInViewer={vi.fn()} onNotify={onNotify} />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(/表示中 2 \/ 2 法令/)).toBeInTheDocument();
+    });
+
+    // Accessible canvas roles & labels
+    expect(screen.getByRole('img', { name: '元号別の法令分布チャート' })).toBeInTheDocument();
+    expect(screen.getByRole('img', { name: '法令種別の分布チャート' })).toBeInTheDocument();
+    expect(screen.getByRole('img', { name: '条文数 Top 15 法令チャート' })).toBeInTheDocument();
+    expect(screen.getByRole('img', { name: '定義用語数 Top 10 法令チャート' })).toBeInTheDocument();
+    expect(screen.getByRole('img', { name: '他法令からの被参照数 Top 15 チャート' })).toBeInTheDocument();
+    expect(screen.getByRole('img', { name: '日本法令 複雑度バブルマップ' })).toBeInTheDocument();
+
+    // Filter to 憲法 -> 1 law plotted
+    const typeSelect = screen.getByRole('combobox', { name: 'バブルマップ法令種別' });
+    fireEvent.change(typeSelect, { target: { value: '憲法' } });
+    expect(screen.getByText(/表示中 1 \/ 2 法令/)).toBeInTheDocument();
+
+    // Filter to 政令 -> empty state
+    fireEvent.change(typeSelect, { target: { value: '政令' } });
+    expect(screen.getByText(/表示中 0 \/ 2 法令/)).toBeInTheDocument();
+    expect(
+      screen.getByText('現在の軸・種別フィルタに該当するデータがありません。'),
+    ).toBeInTheDocument();
+
+    // Enrichment failure reports error via onNotify
+    fireEvent.click(screen.getByRole('button', { name: 'DuckDB で枝番率・文字数を追加集計' }));
+    await waitFor(() => {
+      expect(onNotify).toHaveBeenCalledWith('error', '集計タイムアウト');
+    });
+  });
 });
 

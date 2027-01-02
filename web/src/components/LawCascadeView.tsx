@@ -1,10 +1,11 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useState } from 'react';
 import type { MacroGraphData } from '../lib/types';
 import {
   buildLawCascadeLayout,
   type CascadeLink,
   type CascadeNode,
 } from '../lib/vizLayouts';
+import { sanitizeSvgId, truncateForSvgWidth } from '../lib/vizTheme';
 
 interface LawCascadeViewProps {
   macroData: MacroGraphData;
@@ -20,10 +21,18 @@ export function LawCascadeView({
   selectedLawId,
   onSelectLawNode,
 }: LawCascadeViewProps) {
+  const rawId = useId();
+  const svgPrefix = sanitizeSvgId(rawId);
+
   const [focusMode, setFocusMode] = useState(true);
   const [includeSameTier, setIncludeSameTier] = useState(false);
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
   const [hoveredLink, setHoveredLink] = useState<CascadeLink | null>(null);
+
+  useEffect(() => {
+    setHoveredNodeId(null);
+    setHoveredLink(null);
+  }, [macroData, selectedLawId, focusMode, includeSameTier]);
 
   const layout = useMemo(
     () =>
@@ -31,6 +40,11 @@ export function LawCascadeView({
         includeSameTier,
       }),
     [macroData, focusMode, selectedLawId, includeSameTier],
+  );
+
+  const nodeById = useMemo(
+    () => new Map(layout.nodes.map((n) => [n.lawId, n])),
+    [layout.nodes],
   );
 
   const activeNodeId = hoveredNodeId ?? layout.focusedLawId;
@@ -45,23 +59,28 @@ export function LawCascadeView({
     return set;
   }, [activeNodeId, layout.links]);
 
-  const hoveredNode = useMemo(
-    () => layout.nodes.find((n) => n.lawId === hoveredNodeId) ?? null,
-    [layout.nodes, hoveredNodeId],
-  );
+  const hoveredNode = hoveredNodeId ? nodeById.get(hoveredNodeId) ?? null : null;
+
+  const activateLink = (link: CascadeLink) => {
+    const targetNode = nodeById.get(link.targetId) ?? nodeById.get(link.sourceId);
+    if (targetNode) {
+      onSelectLawNode(targetNode);
+    }
+  };
 
   return (
     <div className="viz-stage">
       <div className="viz-subbar">
-        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+        <div className="viz-controls-row">
           <div
-            className="segmented"
-            style={{ display: 'inline-grid', gridTemplateColumns: 'repeat(2, auto)', width: 'auto' }}
+            className="segmented viz-segmented-2"
+            role="group"
             aria-label="法体系フロー表示範囲"
           >
             <button
               type="button"
               className={focusMode ? 'active' : ''}
+              aria-pressed={focusMode}
               onClick={() => setFocusMode(true)}
             >
               選択法令の委任系統
@@ -69,6 +88,7 @@ export function LawCascadeView({
             <button
               type="button"
               className={!focusMode ? 'active' : ''}
+              aria-pressed={!focusMode}
               onClick={() => setFocusMode(false)}
             >
               全法体系トップ
@@ -77,6 +97,7 @@ export function LawCascadeView({
           <button
             type="button"
             className={`chip ${includeSameTier ? 'active' : ''}`}
+            aria-pressed={includeSameTier}
             onClick={() => setIncludeSameTier((prev) => !prev)}
           >
             同種別間リンク
@@ -86,6 +107,11 @@ export function LawCascadeView({
         <div className="chip-row">
           <span className="chip">法令ノード: {layout.stats.nodeCount}</span>
           <span className="chip active">委任・参照フロー: {layout.stats.linkCount}</span>
+          {layout.hiddenSameTierCount > 0 && !includeSameTier && (
+            <span className="viz-hint">
+              ※同種別間リンク {layout.hiddenSameTierCount}件を非表示中
+            </span>
+          )}
           {layout.fallbackToGlobal && focusMode && (
             <span className="viz-hint">※選択法令はマクロ上位外のため全体トップを表示中</span>
           )}
@@ -99,6 +125,33 @@ export function LawCascadeView({
           role="img"
           aria-label="法体系カスケードフロー図"
         >
+          <defs>
+            {layout.tiers.map((tier) => (
+              <marker
+                key={`marker-${tier.tier}`}
+                id={`${svgPrefix}-arrow-${tier.tier}`}
+                markerWidth="8"
+                markerHeight="6"
+                refX="7"
+                refY="3"
+                orient="auto"
+                markerUnits="userSpaceOnUse"
+              >
+                <path d="M 0 0 L 8 3 L 0 6 Z" fill={tier.color} />
+              </marker>
+            ))}
+            {layout.nodes.map((node, idx) => (
+              <clipPath key={`clip-node-${node.lawId}`} id={`${svgPrefix}-node-${idx}`}>
+                <rect
+                  x={node.x + 8}
+                  y={node.y + 1}
+                  width={Math.max(0, node.width - 12)}
+                  height={Math.max(0, node.height - 2)}
+                />
+              </clipPath>
+            ))}
+          </defs>
+
           {/* Tier column guides and headers */}
           {layout.tiers.map((tier) => (
             <g key={tier.tier}>
@@ -128,6 +181,7 @@ export function LawCascadeView({
           {/* Ribbons */}
           <g fill="none">
             {layout.links.map((link) => {
+              const sourceTier = nodeById.get(link.sourceId)?.tier ?? 0;
               const isHighlighted =
                 hoveredLink?.id === link.id ||
                 (hoveredNodeId !== null &&
@@ -142,33 +196,53 @@ export function LawCascadeView({
                 <path
                   key={link.id}
                   d={link.path}
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`${link.sourceTitle} から ${link.targetTitle} への参照 (${link.weight}件)`}
+                  className="viz-interactive"
                   stroke={link.color}
                   strokeWidth={link.strokeWidth}
-                  strokeOpacity={isHighlighted ? 0.85 : isDimmed ? 0.08 : link.isFocusEdge ? 0.62 : 0.34}
+                  strokeOpacity={
+                    isHighlighted ? 0.85 : isDimmed ? 0.08 : link.isFocusEdge ? 0.62 : 0.34
+                  }
                   strokeDasharray={link.isSameTier ? '4 3' : undefined}
-                  style={{ cursor: 'pointer' }}
+                  markerEnd={`url(#${svgPrefix}-arrow-${sourceTier})`}
                   onMouseEnter={() => setHoveredLink(link)}
                   onMouseLeave={() => setHoveredLink(null)}
-                />
+                  onFocus={() => setHoveredLink(link)}
+                  onBlur={() => setHoveredLink((prev) => (prev?.id === link.id ? null : prev))}
+                  onClick={() => activateLink(link)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      activateLink(link);
+                    }
+                  }}
+                >
+                  <title>{`${link.sourceTitle} → ${link.targetTitle}（参照件数: ${link.weight}件）`}</title>
+                </path>
               );
             })}
           </g>
 
           {/* Law nodes */}
-          {layout.nodes.map((node) => {
+          {layout.nodes.map((node, idx) => {
             const isDimmed = hoveredNodeId !== null && !connectedIds.has(node.lawId);
-            const label =
-              node.lawTitle.length > 10 ? `${node.lawTitle.slice(0, 10)}…` : node.lawTitle;
+            const label = truncateForSvgWidth(node.lawTitle, node.width - 18, 10.5);
             return (
               <g
                 key={node.lawId}
                 role="button"
                 tabIndex={0}
                 aria-label={`${node.lawTitle} を選択`}
+                className="viz-interactive"
                 opacity={isDimmed ? 0.25 : 1}
-                style={{ cursor: 'pointer' }}
                 onMouseEnter={() => setHoveredNodeId(node.lawId)}
                 onMouseLeave={() => setHoveredNodeId(null)}
+                onFocus={() => setHoveredNodeId(node.lawId)}
+                onBlur={() =>
+                  setHoveredNodeId((prev) => (prev === node.lawId ? null : prev))
+                }
                 onClick={() => onSelectLawNode(node)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
@@ -177,6 +251,7 @@ export function LawCascadeView({
                   }
                 }}
               >
+                <title>{`${node.lawTitle}（${node.lawType} / 被参照 ${node.inWeight} / 参照 ${node.outWeight}）`}</title>
                 <rect
                   x={node.x}
                   y={node.y}
@@ -195,27 +270,27 @@ export function LawCascadeView({
                   rx={2}
                   fill={node.color}
                 />
-                <text
-                  x={node.x + 11}
-                  y={node.y + Math.min(16, node.height / 2 + 4)}
-                  fill="#f8fafc"
-                  fontSize={10.5}
-                  fontWeight={node.isFocus ? 700 : 500}
-                  pointerEvents="none"
-                >
-                  {label}
-                </text>
-                {node.height >= 32 && (
+                <g clipPath={`url(#${svgPrefix}-node-${idx})`} pointerEvents="none">
                   <text
                     x={node.x + 11}
-                    y={node.y + node.height - 6}
-                    fill="#94a3b8"
-                    fontSize={9}
-                    pointerEvents="none"
+                    y={node.y + Math.min(16, node.height / 2 + 4)}
+                    fill="#f8fafc"
+                    fontSize={10.5}
+                    fontWeight={node.isFocus ? 700 : 500}
                   >
-                    被{node.inWeight} / 発{node.outWeight}
+                    {label}
                   </text>
-                )}
+                  {node.height >= 32 && (
+                    <text
+                      x={node.x + 11}
+                      y={node.y + node.height - 6}
+                      fill="#94a3b8"
+                      fontSize={9}
+                    >
+                      被{node.inWeight} / 発{node.outWeight}
+                    </text>
+                  )}
+                </g>
               </g>
             );
           })}
